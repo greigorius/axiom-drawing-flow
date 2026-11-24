@@ -573,6 +573,42 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.ok(!skDwg["S4 Status Date"]);
   ok("log-status: an SK-I sketch takes Revise / No Action even at S4, and writes no client status");
 
+  // ...but the sketch number must not override a sign-off stage. A4.5, PRD and AB are
+  // graded by the contractor, the factory and the as-built check, not the architect, so the
+  // verdict is Approved / Rejected whatever the sheet is numbered. EIT-TMJ-PP-XX-SK-I-97564
+  // sat ungradeable in Pending for six weeks because the number won here: Approved was
+  // refused as invalid, and the only grades on offer moved no file and resolved to DT Review.
+  for (const stage of ["A4.5", "PRD", "AB"]) {
+    submissions = [sketchSub(`subSkSign${stage}`, stage)];
+    updates.length = 0;
+    r = await call("PATCH /api/df/submissions/:id/log-status",
+      { params: { id: `subSkSign${stage}` }, body: { grade: "Approved", returnDate: "2026-10-09" } });
+    assert.strictEqual(r.status, 200, `${stage} Approved must be accepted on a sketch-numbered sheet: ${JSON.stringify(r.json)}`);
+    submissions = [sketchSub(`subSkRev${stage}`, stage)];
+    r = await call("PATCH /api/df/submissions/:id/log-status",
+      { params: { id: `subSkRev${stage}` }, body: { grade: "Revise", returnDate: "2026-10-09" } });
+    assert.strictEqual(r.status, 400, `${stage} must not offer the sketch outcomes`);
+    assert.match(r.json.error, /Valid: Approved, Rejected/);
+  }
+  ok("log-status: a sign-off stage keeps Approved / Rejected on an SK-I sheet");
+
+  // The file move is the half that failed silently: it only fires on Approved / Rejected, so
+  // while the sketch outcomes applied, a PRD sketch was graded and its PDF stayed in Pending.
+  pages.dwgSk2 = { id: "dwgSk2", properties: {} };
+  submissions = [{ id: "subSkPrd", properties: { "Status": sel("Issued"), "Stage": sel("PRD"), "Revision": sel("C01"),
+    "Submission": title(`24-367-560_${SK}_PRD_R1`), "Drawing": rel("dwgSk2"), "Item": rel(), "DT": rel("dtAI"),
+    "Dropbox Path": { url: `Drawing Submissions/24-367/01_Pending/560_PRD_C01_${SK}_SB.pdf` } } }];
+  webhooks.length = 0;
+  updates.length = 0;
+  r = await call("PATCH /api/df/submissions/:id/log-status", { params: { id: "subSkPrd" }, body: { grade: "Approved", returnDate: "2026-10-09" } });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  const skPrdUpd = updates.find((u) => u.page_id === "subSkPrd").properties;
+  assert.strictEqual(skPrdUpd["Client Grade"].select.name, "Approved",
+    "the factory's verdict reaches the submission");
+  assert.strictEqual(updates.find((u) => u.page_id === "dwgSk2").properties["PRD Status"].select.name, "Approved",
+    "and the MDS PRD Status, which the sketch outcomes never wrote");
+  ok("log-status: a PRD sketch records the factory sign-off on the submission and the MDS");
+
   // An S3 coordination sketch has no DWGs, so it never reaches Awaiting Issue on its own.
   // Without the override its three 052 submissions sat at Approved indefinitely.
   submissions = [{ id: "subS3i", properties: { "Status": sel("Approved"), "Stage": sel("S3"), "Drawing": rel("dwgNorm"), "Item": rel(),

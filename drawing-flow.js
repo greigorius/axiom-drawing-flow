@@ -121,7 +121,19 @@ const S3_REVISE = "Revise";
 // Keying off the property would have missed more than half of them.
 const isSketchDrawingNo = (drawingNo) => /-SK-I-/i.test(String(drawingNo ?? ""));
 const SKETCH_GRADES     = [S3_REVISE, "No Action"];
-const usesSketchOutcomes = (stage, drawingNo) => stage === "S3" || isSketchDrawingNo(drawingNo);
+// ...but only where the verdict would have been the architect's A/B/C. A4.5, PRD and AB are
+// signed off by the contractor, the factory and the as-built check, and their answer is
+// Approved / Rejected whatever the sheet is numbered — a sketch issued for production is
+// still accepted or sent back. Letting the number win there left such a drawing ungradeable:
+// log-status rejected Approved as invalid, the grade-move branch (which only fires on
+// Approved / Rejected) never ran so the PDF stayed in Pending, and send-grade-emails read
+// any non-"Approved" grade as DT Review — handing a factory sign-off back to the DT.
+// The cockpit's own batch-grade families are keyed on stage alone, so it offered
+// Approved/Rejected while the backend refused it; keying both on stage settles that too.
+const SIGN_OFF_STAGES    = ["A4.5", "PRD", "AB"];
+const usesSignOffGrades  = (stage) => SIGN_OFF_STAGES.includes(stage);
+const usesSketchOutcomes = (stage, drawingNo) =>
+  stage === "S3" || (isSketchDrawingNo(drawingNo) && !usesSignOffGrades(stage));
 const gradesFor = (stage, drawingNo) =>
   usesSketchOutcomes(stage, drawingNo) ? SKETCH_GRADES : (STAGE_LOG_STATUS_MAP[stage]?.grades ?? []);
 

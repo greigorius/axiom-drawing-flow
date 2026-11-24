@@ -23,10 +23,17 @@ const { useState, useEffect, useRef, useCallback } = React;
 // A sketch is a coordination document whatever stage it carries — the architect marks it
 // up or it goes straight to a supplier, and nobody issues an A/B/C against one. The drawing
 // number is the test: most SK-I drawings are not tagged "Sketch" in the MDS.
+// ...but only where the verdict would have been the architect's A/B/C. A4.5, PRD and AB are
+// signed off by the contractor, the factory and the as-built check, and answer Approved /
+// Rejected whatever the sheet is numbered. This must stay in step with usesSketchOutcomes in
+// drawing-flow.js: when the two disagreed, this modal offered a grade log-status refused.
 const SKETCH_GRADES = ["Revise", "No Action"];
+const SIGN_OFF_STAGES = ["A4.5", "PRD", "AB"];
 const isSketchDrawingNo = (drawingNo) => /-SK-I-/i.test(String(drawingNo ?? ""));
+const usesSketchOutcomes = (stage, drawingNo) =>
+  stage === "S3" || (isSketchDrawingNo(drawingNo) && !SIGN_OFF_STAGES.includes(stage));
 const gradesFor = (stage, drawingNo) =>
-  (stage === "S3" || isSketchDrawingNo(drawingNo))
+  usesSketchOutcomes(stage, drawingNo)
     ? SKETCH_GRADES
     : (STAGE_GRADES[stage] || ["A", "B", "C", "NA"]);
 
@@ -231,7 +238,7 @@ const LogStatusModal = ({ submission, onConfirm, onClose }) => {
   // Only S4/S5/A4.5 carry a `{stage} Comments` property on the MDS. A note typed against
   // PRD or AB still reaches the submission and the DT's email, it just has no MDS home.
   const commentsTracked = ["S4", "S5", "A4.5"].includes(submission.stage);
-  const isS3   = submission.stage === "S3" || isSketchDrawingNo(submission.drawingNo);
+  const isS3   = usesSketchOutcomes(submission.stage, submission.drawingNo);
   const grades = gradesFor(submission.stage, submission.drawingNo);
   const hint   = isS3  ? "Revise = sketch goes back to the DT · No Action = coordination closed"
                : isAB  ? "Approved = As Built accepted · Rejected = revision required"
