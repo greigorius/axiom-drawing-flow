@@ -2,7 +2,7 @@
 const fs = require("fs"), vm = require("vm"), assert = require("assert");
 const srcPath = fs.existsSync(__dirname + "/drawing-flow.js") ? __dirname + "/drawing-flow.js" : __dirname + "/../drawing-flow.js";
 const src = fs.readFileSync(srcPath, "utf8") +
-  "\n;module.exports.__t = { parsePath, parseFilename, parseSubmissionName, computeDropboxMove, gradeReturnsFolder, toShortDropboxPath, locateProject, computeReviewedMove, computeGradeReturnMove, computeIssueMove, computeSignedOffMove, isGradeReturnName, parseClientCommentName, parseSubmissionTitle, padItemNo, itemNoFromTaskName };";
+  "\n;module.exports.__t = { parsePath, parseFilename, parseSubmissionName, computeDropboxMove, gradeReturnsFolder, toShortDropboxPath, locateProject, computeReviewedMove, computeGradeReturnMove, computeIssueMove, computeSignedOffMove, computeClientCopy, wantsClientCopy, isGradeReturnName, parseClientCommentName, parseSubmissionTitle, padItemNo, itemNoFromTaskName };";
 const mod = { exports: {} };
 vm.runInNewContext(src, { module: mod, exports: mod.exports, require: (n) => n === "@netlify/blobs" ? { getStore(){} }
   : n === "./public/lanes.js" ? require(srcPath.replace(/drawing-flow\.js$/, "public/lanes.js")) : require(n), process, console, Date });
@@ -71,6 +71,16 @@ ok("approve from 01_Pending → 03_Ready For Issue", () => assert.strictEqual(
   t.computeDropboxMove(`${P}/01_Pending/003_S4_P01_A-101_GF.pdf`, "approve").to, full(`${P}/03_Ready For Issue/003_S4_P01_A-101_GF.pdf`)));
 ok("issue move Ready For Issue → 04_Issued", () => { const m = t.computeIssueMove(`${P}/03_Ready For Issue/003_S4_P01_A-101_GF.pdf`);
   assert.strictEqual(m.to, full(`${P}/04_Issued/003_S4_P01_A-101_GF.pdf`)); assert.strictEqual(m.toFolderName, "04_Issued"); assert.strictEqual(m.toFolderParent, full(P)); });
+ok("client upload copy: {DrawingNo}.pdf in 07_Client Upload, from Ready For Issue", () => {
+  const m = t.computeIssueMove(`${P}/03_Ready For Issue/003_S4_P01_EIT-TMJ-PP-XX-D-I-34010_GF.pdf`);
+  const c = t.computeClientCopy(m, "EIT-TMJ-PP-XX-D-I-34010");
+  assert.strictEqual(c.from, full(`${P}/03_Ready For Issue/003_S4_P01_EIT-TMJ-PP-XX-D-I-34010_GF.pdf`));
+  assert.strictEqual(c.to, full(`${P}/07_Client Upload/EIT-TMJ-PP-XX-D-I-34010.pdf`));
+  assert.strictEqual(t.computeClientCopy(null, "A-101"), null);
+  assert.strictEqual(t.computeClientCopy(m, null), null); });
+ok("client upload copy: not for supplier issues or PRD", () => {
+  assert.strictEqual(t.wantsClientCopy("S4", false), true); assert.strictEqual(t.wantsClientCopy("A4.5", false), true);
+  assert.strictEqual(t.wantsClientCopy("S4", true), false); assert.strictEqual(t.wantsClientCopy("PRD", false), false); });
 ok("issue move from this morning's un-numbered Approved folder", () => assert.strictEqual(
   t.computeIssueMove(`${P}/Approved/003_S4_P01_A-101_GF.pdf`).to, full(`${P}/04_Issued/003_S4_P01_A-101_GF.pdf`)));
 ok("issue leaves legacy Suffix copies alone", () => assert.strictEqual(t.computeIssueMove(`${P}/S4/Suffix 003/A-101.pdf`), null));
