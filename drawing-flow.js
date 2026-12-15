@@ -252,6 +252,8 @@ const DROPBOX_ROOT = "/DESIGN KNOW HOW/TMJ Interiors";
 //                               client comment PDFs  {YYMMDD}_{Commenter}_{Item}_{Stage}_{Rev}_{DrawingNo}.pdf  (graded → Reviewed/R_{name})
 //                               A4.5 (C01) & PRD Rejected  {Item}_{Stage}_{Rev}_{DrawingNo}_Rejected_{YYMMDD}.pdf
 //     06_Signed Off/         ← A4.5 (C01) & PRD Approved: the PDF moves here from 04_Issued, filename unchanged
+//     07_Client Upload/      ← Issue also saves a copy of the PDF here as {DrawingNo}.pdf, for uploading to the
+//                               client's system (not for supplier issues or PRD); a later revision replaces it
 //
 // Folder matching ignores the "NN_" prefix, so un-numbered folders (Pending, Rejected …)
 // from before the numbering still work.
@@ -267,6 +269,7 @@ const FOLDER = {
   ISSUED:          "04_Issued",
   CLIENT_COMMENTS: "05_Client Comments",
   SIGNED_OFF:      "06_Signed Off",     // A4.5 (C01) & PRD Approved
+  CLIENT_UPLOAD:   "07_Client Upload",  // Issue: a copy named {DrawingNo}.pdf for the client's system
   GRADE_RETURNS:   "Grade Returns",     // LEGACY stage-folder layout only: {ProjectNo}/{Stage}/Grade Returns
   REVIEWED:        "Reviewed",          // …/Client Comments/Reviewed/R_{name} once the DM has graded
 };
@@ -470,6 +473,18 @@ function computeIssueMove(rawPath) {
   return { from: fullPath, to: `${toFolder}/${filename}`, toFolder, toFolderParent: projectRoot,
            toFolderName: FOLDER.ISSUED, newFilename: filename };
 }
+
+// Client upload copy (Dec 2026): Issue also copies the PDF to {ProjectNo}/07_Client Upload/{DrawingNo}.pdf,
+// the name the client's system wants. 04_Issued stays the master record; the copy only saves renaming by
+// hand, and it used to be kept in the item's Issued Drawings folder, which now holds merged sets only.
+// Copied from Ready For Issue before Make moves the file, so there is no race with the move.
+function computeClientCopy(issueMove, drawingNo) {
+  if (!issueMove || !drawingNo) return null;
+  const toFolder = `${issueMove.toFolderParent}/${FOLDER.CLIENT_UPLOAD}`;
+  return { from: issueMove.from, to: `${toFolder}/${String(drawingNo).trim().replace(/[\\/:*?"<>|]+/g, "-")}.pdf` };
+}
+// Supplier issues (No Client Approval) and PRD (the factory) never go on the client's system
+const wantsClientCopy = (stage, noClientApproval) => !noClientApproval && !/^PRD/i.test(String(stage || ""));
 
 // Dropbox move instruction for approve / bounce. Only a file still sitting directly in a
 // Pending folder can be moved — anything else returns null (as before).
@@ -1104,6 +1119,39 @@ function makeDTResolver(notion) {
 // here would race the response and frequently get cut off mid-request, silently dropping
 // the trigger to Make. (This was confirmed as the cause of "Scan Comments" intermittently
 // not triggering — the request usually didn't get a chance to leave before the function froze.)
+// Direct Dropbox calls, for the few file jobs that don't go through Make (the client upload copy).
+// Uses the same Dropbox app settings as the Sheet Wall: DROPBOX_APP_KEY, DROPBOX_APP_SECRET and
+// DROPBOX_REFRESH_TOKEN. Without them, nothing is copied and Issue carries on as before.
+let dbxToken = null;
+async function dropboxCall(endpoint, body) {
+  const { DROPBOX_APP_KEY: key, DROPBOX_APP_SECRET: secret, DROPBOX_REFRESH_TOKEN: refresh } = process.env;
+  if (!key || !secret || !refresh) return { skipped: true };
+  if (!dbxToken || dbxToken.exp < Date.now()) {
+    const r = await fetch("https://api.dropboxapi.com/oauth2/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded",
+                 Authorization: "Basic " + Buffer.from(`${key}:${secret}`).toString("base64") },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh }).toString(),
+    });
+    if (!r.ok) throw new Error(`Dropbox sign-in failed (${r.status})`);
+    const j = await r.json();
+    dbxToken = { v: j.access_token, exp: Date.now() + (Number(j.expires_in || 3600) - 60) * 1000 };
+  }
+  const r = await fetch(`https://api.dropboxapi.com/2/${endpoint}`, {
+    method: "POST", headers: { Authorization: `Bearer ${dbxToken.v}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  if (!r.ok) { const e = new Error(`Dropbox ${endpoint} ${r.status}: ${text.slice(0, 200)}`); e.body = text; throw e; }
+  return text ? JSON.parse(text) : {};
+}
+// Replace any earlier revision's copy, then copy. Returns false when Dropbox isn't set up.
+async function saveClientCopy(copy) {
+  try { if ((await dropboxCall("files/delete_v2", { path: copy.to })).skipped) return false; }
+  catch (e) { if (!/not_found/.test(e.body || "")) throw e; }
+  await dropboxCall("files/copy_v2", { from_path: copy.from, to_path: copy.to, autorename: false });
+  return true;
+}
+
 async function fireWebhook(url, payload) {
   if (!url) return;
   try {
@@ -3133,6 +3181,19 @@ module.exports = function mountDrawingFlow(app, notion) {
       return res.status(500).json({ ok: false, error: "Submission update failed", detail: err.message });
     }
 
+    // The client upload copy is made before Make moves the PDF out of Ready For Issue
+    let clientCopy = null;
+    const copy = wantsClientCopy(stage, noClientApproval) ? computeClientCopy(issueMove, issueDrawingNo) : null;
+    if (copy) {
+      try {
+        if (await saveClientCopy(copy)) clientCopy = copy.to;
+        else console.warn("[issue] Dropbox app settings not set — no 07_Client Upload copy");
+      } catch (err) {
+        console.warn(`[issue] 07_Client Upload copy failed for ${id}:`, err.message);
+        errors.push(`Client upload copy: ${err.message}`);
+      }
+    }
+
     if (issueMove && issueFilesHook && issueDrawingNo) {
       // Scenario 4 lists the Ready For Issue folder and moves every file whose name carries
       // this drawing number — PDF, DWGs, anything else the DT put beside it.
@@ -3189,7 +3250,7 @@ module.exports = function mountDrawingFlow(app, notion) {
     // DT email is batched via POST /api/df/send-dt-emails
     console.log(`[issue] ${id} => ${issueDrawingStatus}${issueMove ? ` · moved to ${issueMove.to}` : ""}`);
     res.json({ ok: true, issuedDate, drawingStatus: issueDrawingStatus, noClientApproval, ballInCourt: issueBIC,
-               ...(issueMove ? { movedTo: issueMove.to } : {}), ...(errors.length ? { errors } : {}) });
+               ...(issueMove ? { movedTo: issueMove.to } : {}), ...(clientCopy ? { clientCopy } : {}), ...(errors.length ? { errors } : {}) });
   });
 
   // POST /api/df/stage-upload
