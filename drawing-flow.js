@@ -252,6 +252,8 @@ const DROPBOX_ROOT = "/DESIGN KNOW HOW/TMJ Interiors";
 //                               client comment PDFs  {YYMMDD}_{Commenter}_{Item}_{Stage}_{Rev}_{DrawingNo}.pdf  (graded → Reviewed/R_{name})
 //                               A4.5 (C01) & PRD Rejected  {Item}_{Stage}_{Rev}_{DrawingNo}_Rejected_{YYMMDD}.pdf
 //     06_Signed Off/         ← A4.5 (C01) & PRD Approved: the PDF moves here from 04_Issued, filename unchanged
+//     04_Issued/ is filled by Drawing Flow itself at Issue (one Dropbox batch move), or by Make's
+//                               Issue Files scenario when Drawing Flow has no Dropbox settings
 //     07_Client Upload/      ← Issue also saves a copy of the PDF here as {DrawingNo}.pdf, for uploading to the
 //                               client's system (not for supplier issues or PRD); a later revision replaces it
 //
@@ -477,7 +479,7 @@ function computeIssueMove(rawPath) {
 // Client upload copy (Dec 2026): Issue also copies the PDF to {ProjectNo}/07_Client Upload/{DrawingNo}.pdf,
 // the name the client's system wants. 04_Issued stays the master record; the copy only saves renaming by
 // hand, and it used to be kept in the item's Issued Drawings folder, which now holds merged sets only.
-// Copied from Ready For Issue before Make moves the file, so there is no race with the move.
+// Copied from Ready For Issue before the file is moved, so there is no race with the move.
 function computeClientCopy(issueMove, drawingNo) {
   if (!issueMove || !drawingNo) return null;
   const toFolder = `${issueMove.toFolderParent}/${FOLDER.CLIENT_UPLOAD}`;
@@ -1142,12 +1144,57 @@ async function dropboxCall(endpoint, body) {
     const j = await r.json();
     dbxToken = { v: j.access_token, exp: Date.now() + (Number(j.expires_in || 3600) - 60) * 1000 };
   }
-  const r = await fetch(`https://api.dropboxapi.com/2/${endpoint}`, {
-    method: "POST", headers: { Authorization: `Bearer ${dbxToken.v}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  const text = await r.text();
-  if (!r.ok) { const e = new Error(`Dropbox ${endpoint} ${r.status}: ${text.slice(0, 200)}`); e.body = text; throw e; }
-  return text ? JSON.parse(text) : {};
+  // Dropbox answers 429 (too many writes at once) when other writes to the account are under
+  // way; it says how long to wait. Wait and try again, a few times, within the function's time.
+  for (let attempt = 0; ; attempt++) {
+    const r = await fetch(`https://api.dropboxapi.com/2/${endpoint}`, {
+      method: "POST", headers: { Authorization: `Bearer ${dbxToken.v}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    if (r.status === 429 && attempt < 3) {
+      // Kept short: Netlify gives the whole request about 10 seconds
+      const wait = Math.min(Number(r.headers?.get?.("Retry-After")) || 1, 1);
+      await new Promise((ok) => setTimeout(ok, wait * 1000));
+      continue;
+    }
+    if (!r.ok) { const e = new Error(`Dropbox ${endpoint} ${r.status}: ${text.slice(0, 200)}`); e.body = text; e.status = r.status; throw e; }
+    return text ? JSON.parse(text) : {};
+  }
+}
+
+// A drawing number inside a filename, as a whole token: "…-4513" must not pick up "…-45130"
+const drawingNoIn = (name, drawingNo) =>
+  new RegExp(`(^|[^A-Za-z0-9])${String(drawingNo).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9]|$)`, "i").test(name);
+
+// Issue (Dec 2026): Drawing Flow moves the drawing's files itself — the PDF, DWGs and anything
+// else carrying the drawing number in Ready For Issue — to 04_Issued in ONE Dropbox request
+// (move_batch_v2). Make's Issue Files scenario moved them one call per file, and when several
+// went at once Dropbox refused all but the first with a 429. Returns null when Dropbox isn't
+// set up here, so the caller falls back to Make.
+async function moveIssuedFiles({ fromFolder, toFolder, drawingNo }) {
+  const first = await dropboxCall("files/list_folder", { path: fromFolder, limit: 2000 });
+  if (first.skipped) return null;
+  const entries = [...(first.entries || [])];
+  for (let page = first; page.has_more; ) { page = await dropboxCall("files/list_folder/continue", { cursor: page.cursor }); entries.push(...(page.entries || [])); }
+  const files = entries.filter((e) => e[".tag"] === "file" && drawingNoIn(e.name, drawingNo));
+  if (!files.length) return { moved: [], failed: [] };
+  try { await dropboxCall("files/create_folder_v2", { path: toFolder, autorename: false }); }
+  catch (e) { if (!/conflict/.test(e.body || "")) throw e; }   // already there
+  const moves = files.map((f) => ({ from_path: f.path_display, to_path: `${toFolder}/${f.name}` }));
+  let res = await dropboxCall("files/move_batch_v2", { entries: moves, autorename: false });
+  // Dropbox may finish the batch in the background: check on it briefly. If it is still going,
+  // it carries on regardless; say so rather than keep the cockpit waiting.
+  const jobId = res.async_job_id;
+  for (let i = 0; res[".tag"] === "async_job_id" || res[".tag"] === "in_progress"; i++) {
+    if (i >= 6) return { moved: moves.map((m) => m.to_path), failed: [], pending: true };
+    await new Promise((ok) => setTimeout(ok, 400));
+    res = await dropboxCall("files/move_batch/check_v2", { async_job_id: jobId });
+  }
+  if (res[".tag"] === "failed") throw new Error("Dropbox could not move the files");
+  const moved = [], failed = [];
+  (res.entries || []).forEach((e, i) => (e[".tag"] === "success" ? moved : failed).push(e[".tag"] === "success"
+    ? moves[i].to_path : `${files[i].name}: ${JSON.stringify(e.failure || {}).slice(0, 120)}`));
+  return { moved, failed };
 }
 // Replace any earlier revision's copy, then copy. Returns false when Dropbox isn't set up.
 async function saveClientCopy(copy) {
@@ -3207,7 +3254,23 @@ module.exports = function mountDrawingFlow(app, notion) {
       }
     }
 
-    if (issueMove && issueFilesHook && issueDrawingNo) {
+    // Move the drawing's files to 04_Issued here, in one Dropbox request; Make only if that
+    // isn't set up, or as a second try if Dropbox refused (Make re-lists the folder, so files
+    // already moved are not moved twice).
+    let issueFiles = null;
+    if (issueMove && issueDrawingNo) {
+      try {
+        issueFiles = await moveIssuedFiles({ fromFolder: issueMove.from.split("/").slice(0, -1).join("/"), toFolder: issueMove.toFolder, drawingNo: issueDrawingNo });
+        if (issueFiles && issueFiles.failed.length) errors.push(`Not moved to 04_Issued: ${issueFiles.failed.join("; ")}`);
+        if (issueFiles && !issueFiles.moved.length && !issueFiles.failed.length) console.warn(`[issue] ${id}: no files for ${issueDrawingNo} in Ready For Issue`);
+      } catch (err) {
+        console.warn(`[issue] direct move failed for ${id}, handing it to Make:`, err.message);
+        issueFiles = null;
+      }
+    }
+    if (issueFiles) {
+      // done above
+    } else if (issueMove && issueFilesHook && issueDrawingNo) {
       // Scenario 4 lists the Ready For Issue folder and moves every file whose name carries
       // this drawing number — PDF, DWGs, anything else the DT put beside it.
       await fireWebhook(issueFilesHook, {
@@ -3263,7 +3326,9 @@ module.exports = function mountDrawingFlow(app, notion) {
     // DT email is batched via POST /api/df/send-dt-emails
     console.log(`[issue] ${id} => ${issueDrawingStatus}${issueMove ? ` · moved to ${issueMove.to}` : ""}`);
     res.json({ ok: true, issuedDate, drawingStatus: issueDrawingStatus, noClientApproval, ballInCourt: issueBIC,
-               ...(issueMove ? { movedTo: issueMove.to } : {}), ...(clientCopy ? { clientCopy } : {}), ...(errors.length ? { errors } : {}) });
+               ...(issueMove ? { movedTo: issueMove.to } : {}), ...(clientCopy ? { clientCopy } : {}),
+               ...(issueFiles ? { filesMoved: issueFiles.moved, ...(issueFiles.pending ? { movePending: true } : {}) } : {}),
+               ...(errors.length ? { errors } : {}) });
   });
 
   // POST /api/df/stage-upload

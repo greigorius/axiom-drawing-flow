@@ -19,12 +19,33 @@ const blobs = { getStore: () => ({
   },
 }) };
 const webhooks = [];
-const fetchMock = async (url, opts) => { webhooks.push({ url, body: JSON.parse(opts.body) }); return { ok: true, status: 200, text: async () => "Accepted" }; };
+// Dropbox, for the moves Drawing Flow makes itself: a folder of files, calls recorded, and a
+// queue of statuses to answer with first (e.g. a 429) before behaving normally.
+const dbx = { files: {}, calls: [], once: {} };   // once[endpoint] = replies to give first
+const dbxReply = (status, obj, headers = {}) => ({ ok: status < 300, status, headers: { get: (k) => headers[k] ?? null }, text: async () => JSON.stringify(obj), json: async () => obj });
+const dropboxFake = (url, opts) => {
+  if (/oauth2\/token/.test(url)) return dbxReply(200, { access_token: "tok", expires_in: 14400 });
+  const ep = url.replace("https://api.dropboxapi.com/2/", ""), body = JSON.parse(opts.body);
+  dbx.calls.push({ ep, body });
+  if (dbx.once[ep]?.length) return dbx.once[ep].shift();
+  if (ep === "files/list_folder") return dbxReply(200, { entries: Object.keys(dbx.files).filter((p) => p.startsWith(body.path + "/")).map((p) => ({ ".tag": "file", name: p.split("/").pop(), path_display: p })), has_more: false });
+  if (ep === "files/create_folder_v2") return dbxReply(409, { error_summary: "path/conflict/folder/" });
+  if (ep === "files/move_batch_v2") {
+    for (const m of body.entries) { dbx.files[m.to_path] = 1; delete dbx.files[m.from_path]; }
+    return dbxReply(200, { ".tag": "async_job_id", async_job_id: "job1" });
+  }
+  if (ep === "files/move_batch/check_v2") return dbxReply(200, { ".tag": "complete", entries: dbx.calls.filter((c) => c.ep === "files/move_batch_v2").pop().body.entries.map(() => ({ ".tag": "success" })) });
+  return dbxReply(200, {});
+};
+const fetchMock = async (url, opts) => {
+  if (/dropboxapi\.com/.test(url)) return dropboxFake(url, opts);
+  webhooks.push({ url, body: JSON.parse(opts.body) }); return { ok: true, status: 200, text: async () => "Accepted" };
+};
 const mod = { exports: {} };
 const srcPath = fs.existsSync(__dirname + "/drawing-flow.js") ? __dirname + "/drawing-flow.js" : __dirname + "/../drawing-flow.js";
 vm.runInNewContext(fs.readFileSync(srcPath, "utf8"),
   { module: mod, exports: mod.exports, require: (n) => n === "@netlify/blobs" ? blobs
-      : n === "./public/lanes.js" ? require(srcPath.replace(/drawing-flow\.js$/, "public/lanes.js")) : require(n), process: { env }, console: { ...console, log(){}, warn(){} }, fetch: fetchMock, setTimeout, Promise, Date, Map, Set, JSON, Math });
+      : n === "./public/lanes.js" ? require(srcPath.replace(/drawing-flow\.js$/, "public/lanes.js")) : require(n), process: { env }, console: { ...console, log(){}, warn(){} }, fetch: fetchMock, setTimeout, Promise, Date, Map, Set, JSON, Math, Buffer, URLSearchParams });
 
 // ---- Notion mock ---------------------------------------------------------
 const title = (t) => ({ title: [{ plain_text: t }] });
@@ -548,8 +569,47 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.strictEqual(isf.toFolderName, "04_Issued"); assert.strictEqual(isf.toFolderParent, `${R}/24-367`);
   assert.strictEqual(hook("move-files"), undefined);   // no separate single-file move
   assert.strictEqual(updates[0].properties["Dropbox Path"].url, `Drawing Submissions/24-367/04_Issued/003_S4_P01_${DWG}_GF.pdf`);
-  delete env.MAKE_ISSUE_FILES_WEBHOOK;
   ok("issue → issue-files webhook moves every file for that drawing number");
+
+  // With Dropbox set up, Drawing Flow moves the files itself, all in one request, and Make is not asked
+  Object.assign(env, { DROPBOX_APP_KEY: "k", DROPBOX_APP_SECRET: "s", DROPBOX_REFRESH_TOKEN: "r" });
+  const RFI = `${R}/24-367/03_Ready For Issue`;
+  const dbxReset = (names) => { dbx.files = Object.fromEntries(names.map((n) => [`${RFI}/${n}`, 1])); dbx.calls.length = 0; dbx.once = {}; };
+  dbxReset([`003_S4_P01_${DWG}_GF.pdf`, `003_S4_P01_${DWG}_GF.dwg`, `003_S4_P01_${DWG}0_GF.pdf`, `004_S4_P01_EIT-OTHER_GF.pdf`]);
+  submissions = [{ id: "subD1", properties: { "Status": sel("Awaiting Issue"), "Stage": sel("S4"), "Drawing": rel("dwg1"), "Item": rel(),
+    "Submission": title(`24-367-003_${DWG}_S4_R1`), "Revision": sel("P01"),
+    "Dropbox Path": { url: `Drawing Submissions/24-367/03_Ready For Issue/003_S4_P01_${DWG}_GF.pdf` } } }];
+  webhooks.length = 0;
+  r = await call("PATCH /api/df/submissions/:id/issue", { params: { id: "subD1" } });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  const batches = dbx.calls.filter((c) => c.ep === "files/move_batch_v2");
+  assert.strictEqual(batches.length, 1, "one request for all the files");
+  assert.strictEqual(JSON.stringify(batches[0].body.entries.map((m) => m.to_path).sort()),
+    JSON.stringify([`${R}/24-367/04_Issued/003_S4_P01_${DWG}_GF.dwg`, `${R}/24-367/04_Issued/003_S4_P01_${DWG}_GF.pdf`]),
+    "the PDF and DWG move; a drawing number that only starts the same (…0) and other drawings stay");
+  assert.strictEqual(hook("issue-files"), undefined, "Make is not asked");
+  assert.strictEqual(r.json.filesMoved.length, 2);
+  ok("issue: Drawing Flow moves the drawing's files to 04_Issued itself, in one Dropbox request");
+
+  // Dropbox busy (429): wait and try again rather than give up
+  dbxReset([`003_S4_P01_${DWG}_GF.pdf`]);
+  dbx.once["files/move_batch_v2"] = [dbxReply(429, { error_summary: "too_many_write_operations/" }, { "Retry-After": "0" })];
+  submissions[0].properties["Status"] = sel("Awaiting Issue"); webhooks.length = 0;
+  r = await call("PATCH /api/df/submissions/:id/issue", { params: { id: "subD1" } });
+  assert.strictEqual(dbx.calls.filter((c) => c.ep === "files/move_batch_v2").length, 2, "tried again after the 429");
+  assert.ok(dbx.files[`${R}/24-367/04_Issued/003_S4_P01_${DWG}_GF.pdf`], "and the file moved");
+  assert.strictEqual(hook("issue-files"), undefined);
+  ok("issue: a Dropbox 429 is waited out and retried");
+
+  // Dropbox refusing outright: hand it to Make as before
+  dbxReset([`003_S4_P01_${DWG}_GF.pdf`]);
+  dbx.once["files/list_folder"] = [dbxReply(500, { error_summary: "internal_error/" })];
+  submissions[0].properties["Status"] = sel("Awaiting Issue"); webhooks.length = 0;
+  r = await call("PATCH /api/df/submissions/:id/issue", { params: { id: "subD1" } });
+  assert.strictEqual(r.status, 200);
+  assert.ok(hook("issue-files"), "Make moves them instead");
+  ok("issue: if Dropbox fails, Make's Issue Files scenario moves the files");
+  delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; delete env.MAKE_ISSUE_FILES_WEBHOOK;
 
   // ── No client approval: issued to a supplier, not finished ──────────────
   // The flag says the drawing goes to a supplier instead of out for client approval. It is
