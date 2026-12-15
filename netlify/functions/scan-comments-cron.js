@@ -15,7 +15,21 @@
 
 const WEBHOOK = process.env.MAKE_CR_INGEST_WEBHOOK || process.env.MAKE_ACTIONS_WEBHOOK;
 
-exports.handler = async () => {
+// Before the scan, sort each project's 05_Client Comments/00_Inbox: comment PDFs saved under any
+// name are renamed to the comment naming and moved up, so the scan finds them (see
+// sortCommentInbox in drawing-flow.js). Needs Drawing Flow's Dropbox settings; skipped without.
+async function sortInbox(event) {
+  try {
+    try { require("@netlify/blobs").connectLambda(event); } catch {}
+    const { Client } = require("@notionhq/client");
+    const { sortCommentInbox } = require("../../drawing-flow");
+    const r = await sortCommentInbox(new Client({ auth: process.env.NOTION_TOKEN }));
+    console.log("[scan-comments-cron] inbox:", JSON.stringify(r));
+  } catch (err) { console.error("[scan-comments-cron] inbox sort failed:", err.message); }
+}
+
+exports.handler = async (event) => {
+  await sortInbox(event);
   if (!WEBHOOK) {
     console.error("[scan-comments-cron] MAKE_CR_INGEST_WEBHOOK / MAKE_ACTIONS_WEBHOOK not set — nothing fired.");
     return { statusCode: 500, body: JSON.stringify({ ok: false, error: "webhook env var not set" }) };

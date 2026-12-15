@@ -21,14 +21,25 @@ const blobs = { getStore: () => ({
 const webhooks = [];
 // Dropbox, for the moves Drawing Flow makes itself: a folder of files, calls recorded, and a
 // queue of statuses to answer with first (e.g. a 429) before behaving normally.
-const dbx = { files: {}, calls: [], once: {} };   // once[endpoint] = replies to give first
+const dbx = { files: {}, folders: new Set(), calls: [], once: {}, written: {} };   // once[endpoint] = replies to give first
 const dbxReply = (status, obj, headers = {}) => ({ ok: status < 300, status, headers: { get: (k) => headers[k] ?? null }, text: async () => JSON.stringify(obj), json: async () => obj });
 const dropboxFake = (url, opts) => {
   if (/oauth2\/token/.test(url)) return dbxReply(200, { access_token: "tok", expires_in: 14400 });
+  if (/content\.dropboxapi\.com/.test(url)) { dbx.written[JSON.parse(opts.headers["Dropbox-API-Arg"]).path] = String(opts.body); return dbxReply(200, {}); }
   const ep = url.replace("https://api.dropboxapi.com/2/", ""), body = JSON.parse(opts.body);
   dbx.calls.push({ ep, body });
   if (dbx.once[ep]?.length) return dbx.once[ep].shift();
-  if (ep === "files/list_folder") return dbxReply(200, { entries: Object.keys(dbx.files).filter((p) => p.startsWith(body.path + "/")).map((p) => ({ ".tag": "file", name: p.split("/").pop(), path_display: p })), has_more: false });
+  if (ep === "files/list_folder") {
+    const inside = (p) => p.startsWith(body.path + "/") && !p.slice(body.path.length + 1).includes("/");
+    return dbxReply(200, { has_more: false, entries: [
+      ...[...dbx.folders].filter(inside).map((p) => ({ ".tag": "folder", name: p.split("/").pop(), path_display: p })),
+      ...Object.keys(dbx.files).filter(inside).map((p) => ({ ".tag": "file", name: p.split("/").pop(), path_display: p, server_modified: "2026-12-15T10:00:00Z" })),
+    ] });
+  }
+  if (ep === "files/move_v2") {
+    if (!dbx.files[body.from_path]) return dbxReply(409, { error_summary: "from_lookup/not_found/" });
+    dbx.files[body.to_path] = 1; delete dbx.files[body.from_path]; return dbxReply(200, { metadata: {} });
+  }
   if (ep === "files/create_folder_v2") return dbxReply(409, { error_summary: "path/conflict/folder/" });
   if (ep === "files/move_batch_v2") {
     for (const m of body.entries) { dbx.files[m.to_path] = 1; delete dbx.files[m.from_path]; }
@@ -609,6 +620,21 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.strictEqual(r.status, 200);
   assert.ok(hook("issue-files"), "Make moves them instead");
   ok("issue: if Dropbox fails, Make's Issue Files scenario moves the files");
+
+  // Comment inbox: files saved under any name are renamed and moved up into 05_Client Comments
+  const CC = `${R}/24-367/05_Client Comments`, IN = `${CC}/00_Inbox`;
+  dbx.folders = new Set([`${R}/24-367`, `${R}/24-354`]);
+  dbx.files = { [`${IN}/F&P comments ${DWG} P01.pdf`]: 1, [`${IN}/random scan.pdf`]: 1, [`${CC}/Reviewed/R_260101_F&P_003_S4_P00_${DWG}.pdf`]: 1 };
+  dbx.calls.length = 0; dbx.written = {};
+  submissions = [{ id: "subC1", properties: { "Status": sel("Issued"), "Stage": sel("S4"), "Revision": sel("P01"), "QA Round": { number: 1 },
+    "Submission": title(`24-367-003_${DWG}_S4_R1`), "Drawing": rel("dwg1"), "Item": rel() } }];
+  r = await call("POST /api/df/sort-comment-inbox");
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.ok(dbx.files[`${CC}/251215_F&P_003_S4_P01_${DWG}.pdf`] || dbx.files[`${CC}/261215_F&P_003_S4_P01_${DWG}.pdf`], JSON.stringify(Object.keys(dbx.files)));
+  assert.ok(dbx.files[`${IN}/Check/random scan.pdf`], "the unplaceable one goes to Check");
+  assert.ok(Object.keys(dbx.written).some((k) => k.endsWith("random scan - why.txt")), "with a note saying why");
+  assert.strictEqual(r.json.sorted.length, 1); assert.strictEqual(r.json.check.length, 1);
+  ok("comment inbox: renamed into 05_Client Comments; what can't be placed goes to Check with a note");
   delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; delete env.MAKE_ISSUE_FILES_WEBHOOK;
 
   // ── No client approval: issued to a supplier, not finished ──────────────

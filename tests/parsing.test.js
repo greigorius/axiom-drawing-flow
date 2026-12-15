@@ -2,7 +2,7 @@
 const fs = require("fs"), vm = require("vm"), assert = require("assert");
 const srcPath = fs.existsSync(__dirname + "/drawing-flow.js") ? __dirname + "/drawing-flow.js" : __dirname + "/../drawing-flow.js";
 const src = fs.readFileSync(srcPath, "utf8") +
-  "\n;module.exports.__t = { parsePath, parseFilename, parseSubmissionName, computeDropboxMove, gradeReturnsFolder, toShortDropboxPath, locateProject, computeReviewedMove, computeGradeReturnMove, computeIssueMove, computeSignedOffMove, computeClientCopy, wantsClientCopy, isGradeReturnName, parseClientCommentName, parseSubmissionTitle, padItemNo, itemNoFromTaskName };";
+  "\n;module.exports.__t = { parsePath, parseFilename, parseSubmissionName, computeDropboxMove, gradeReturnsFolder, toShortDropboxPath, locateProject, computeReviewedMove, computeGradeReturnMove, computeIssueMove, computeSignedOffMove, computeClientCopy, wantsClientCopy, placeInboxFile, isGradeReturnName, parseClientCommentName, parseSubmissionTitle, padItemNo, itemNoFromTaskName };";
 const mod = { exports: {} };
 vm.runInNewContext(src, { module: mod, exports: mod.exports, require: (n) => n === "@netlify/blobs" ? { getStore(){} }
   : n === "./public/lanes.js" ? require(srcPath.replace(/drawing-flow\.js$/, "public/lanes.js")) : require(n), process, console, Date });
@@ -205,4 +205,34 @@ ok("client comment: bad names rejected with a reason", () => {
   assert.match(t.parseClientCommentName("comments from F&P").error, /should be/); });
 ok("client comment names never look like C01 returns", () => assert.ok(!t.isGradeReturnName("260604_F&P_200_S4_P01_EIT-TMJ-AA-B3-D-I-24217.PDF")));
 ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`${P}/03_Ready For Issue/x.pdf`)), `${P}/03_Ready For Issue/x.pdf`));
+// ---- comment inbox: names as they come, sorted into the comment naming
+{
+  const D1 = "EIT-TMJ-PP-XX-D-I-34260", D2 = "EIT-TMJ-PP-XX-D-I-34261", D3 = "EIT-TMJ-AA-B2-D-I-45130";
+  const waiting = [
+    { id: "a", itemNo: "024", drawingNo: D1, stage: "S5", revision: "P03", round: 2 },
+    { id: "a0", itemNo: "024", drawingNo: D1, stage: "S4", revision: "P02", round: 1 },
+    { id: "b", itemNo: "024", drawingNo: D2, stage: "S5", revision: "P03", round: 1 },
+    { id: "c", itemNo: "109", drawingNo: D3, stage: "A4.5", revision: "C01", round: 1 },
+  ];
+  const place = (f, known = ["F&P", "LOR"]) => t.placeInboxFile(f, { waiting, known, date: "261215" });
+  ok("inbox: full number, rev and a known commenter", () => {
+    const r = place(`F&P comments - ${D1} P03.pdf`);
+    assert.strictEqual(r.ok, true, r.reason); assert.strictEqual(r.name, `261215_F&P_024_S5_P03_${D1}.pdf`); });
+  ok("inbox: short number only, no rev → the latest out for comment", () =>
+    assert.strictEqual(place("34260 lor markup.pdf").name, `261215_LOR_024_S5_P03_${D1}.pdf`));
+  ok("inbox: an earlier rev still out for comment is honoured", () =>
+    assert.strictEqual(place(`${D1}_P02_F&P.pdf`).name, `261215_F&P_024_S4_P02_${D1}.pdf`));
+  ok("inbox: a new commenter is taken from the one word left", () =>
+    assert.strictEqual(place(`${D3} C01 Arup comments.pdf`).name, `261215_ARUP_109_A4.5_C01_${D3}.pdf`));
+  ok("inbox: commenter spelling follows the project's names", () =>
+    assert.strictEqual(place(`f&p_34261.pdf`).name, `261215_F&P_024_S5_P03_${D2}.pdf`));
+  ok("inbox: a stage in the name picks that round", () =>
+    assert.strictEqual(place(`S4 F&P ${D1}.pdf`).name, `261215_F&P_024_S4_P02_${D1}.pdf`));
+  ok("inbox: two drawings in one name → Check", () => assert.match(place("F&P 34260 and 34261.pdf").reason, /more than one drawing/));
+  ok("inbox: a rev that isn't out → Check", () => assert.match(place(`F&P ${D1} P01.pdf`).reason, /isn't out for comment/));
+  ok("inbox: unknown drawing → Check", () => assert.match(place("F&P 99999.pdf").reason, /No drawing waiting/));
+  ok("inbox: no commenter → Check", () => assert.match(place(`${D1} P03.pdf`).reason, /who commented/));
+  ok("inbox: two candidate commenters → Check", () => assert.match(place(`Smith Jones ${D1}.pdf`, []).reason, /Couldn't tell who commented from: Smith, Jones/));
+  ok("inbox: …4513 does not match …45130", () => assert.match(t.placeInboxFile("F&P 4513.pdf", { waiting, known: ["F&P"], date: "261215" }).reason, /No drawing waiting/));
+}
 console.log(`\n${n} tests passed`);

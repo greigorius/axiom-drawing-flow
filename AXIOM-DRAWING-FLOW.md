@@ -560,6 +560,28 @@ Toolbar toggle **Design | Production**. A4.5 drawings are the client-facing manu
 - The Submissions **Manual Move** checkbox from the first version is unused and can be deleted.
 
 
+### Comment inbox (15 Dec 2026)
+
+Client comment PDFs can be saved into `{ProjectNo}/05_Client Comments/00_Inbox` under whatever
+name they came with. Before each comment scan (the 08:05/12:05/16:05/20:05 schedule, and the
+cockpit's Scan Comments) Drawing Flow sorts every project's inbox:
+
+- **Drawing**: the full drawing number in the name, or its last run of 4+ digits (`34260`),
+  matched only against that project's submissions out for comment (Status Issued, client
+  approval). A name matching two drawings goes to Check.
+- **Revision / stage**: from the name if there (`P03`, `S5`); otherwise the latest one out for
+  comment for that drawing.
+- **Commenter**: a short name already used in that project's comment files (`F&P`, `LOR`), or
+  else the one word left once the drawing number, revision, dates and words like "comments" are
+  taken out. If that isn't clear, Check.
+- **Date**: the day the file was saved.
+
+The file is renamed `{YYMMDD}_{Commenter}_{Item}_{Stage}_{Rev}_{DrawingNo}.pdf` and moved up into
+05_Client Comments, where the scan picks it up as usual. Anything it can't place goes to
+`00_Inbox/Check` with a `… - why.txt` beside it and a cockpit notification; fix the name and save
+it back into 00_Inbox. Needs Drawing Flow's Dropbox settings (`DROPBOX_APP_KEY`,
+`DROPBOX_APP_SECRET`, `DROPBOX_REFRESH_TOKEN`). `POST /api/df/sort-comment-inbox` runs it on demand.
+
 ### Comments that arrive after the grade (2 Dec 2026)
 
 If a client comment PDF lands for a revision that has already been graded (graded from the client's email before the scan saw the file), cr-ingest no longer stops at "no Issued submission". It finds the **Graded** submission at the same stage and revision, logs the PDF on the MDS `{Stage} Comments` if it isn't there yet, adds the `Reviewed/R_` path to the submission's `Comment Paths`, and fires `move-files` (`reason: "late-comments"`) to file it in `Reviewed/`. The feed shows a **warning** saying whether the grade email has already gone (forward the PDF to the DT) or not (it will be linked when sent). This check runs before the dedupe, so a file an earlier scan logged but left loose in `05_Client Comments` is tidied on the next scan.

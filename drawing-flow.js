@@ -274,6 +274,8 @@ const FOLDER = {
   CLIENT_UPLOAD:   "07_Client Upload",  // Issue: a copy named {DrawingNo}.pdf for the client's system
   GRADE_RETURNS:   "Grade Returns",     // LEGACY stage-folder layout only: {ProjectNo}/{Stage}/Grade Returns
   REVIEWED:        "Reviewed",          // …/Client Comments/Reviewed/R_{name} once the DM has graded
+  INBOX:           "00_Inbox",          // …/05_Client Comments/00_Inbox: comment PDFs saved under any name, sorted on a schedule
+  INBOX_CHECK:     "Check",             // …/00_Inbox/Check: files the sorter couldn't place, each with a .txt saying why
 };
 const REVIEWED_PREFIX = "R_";
 
@@ -1165,6 +1167,123 @@ async function dropboxCall(endpoint, body) {
 // A drawing number inside a filename, as a whole token: "…-4513" must not pick up "…-45130"
 const drawingNoIn = (name, drawingNo) =>
   new RegExp(`(^|[^A-Za-z0-9])${String(drawingNo).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Za-z0-9]|$)`, "i").test(name);
+
+// ── Comment inbox (Dec 2026) ──────────────────────────────────────────────────
+// Client comment PDFs can be saved into {ProjectNo}/05_Client Comments/00_Inbox under whatever
+// name they came with. The drawing number is always in the name; the revision and who commented
+// usually are. sortCommentInbox() (run on the comment-scan schedule, and from the cockpit) works
+// out the rest from the submissions waiting for comments, renames each file to
+// {YYMMDD}_{Commenter}_{Item}_{Stage}_{Rev}_{DrawingNo}.pdf and moves it up into 05_Client
+// Comments, where the normal scan picks it up. Anything it can't place with confidence goes to
+// 00_Inbox/Check with a note saying why.
+const INBOX_REV_RE = /^[PC]\d{2,3}[A-Z]?$/;              // P01, C02, P03A (not S4, B2, …)
+const INBOX_NOISE  = new Set(["COMMENT", "COMMENTS", "COMMENTED", "MARKUP", "MARKUPS", "MARKED", "UP", "REV", "REVISION",
+  "DRAWING", "DRAWINGS", "DWG", "REVIEW", "REVIEWED", "RESPONSE", "STATUS", "SHEET", "FINAL", "COPY", "PDF", "AND", "THE",
+  "ON", "FOR", "BY", "TO", "OF", "FROM", "RE", "FW", "FWD", "ISSUE", "ISSUED", "RETURN", "RETURNED", "CLIENT", "CONSULTANT"]);
+const tokenIn = (text, tok) => new RegExp(`(^|[^A-Z0-9])${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Z0-9]|$)`, "i").test(text);
+const drawingShort = (dwg) => { const m = String(dwg).match(/(\d{4,})(?!.*\d)/); return m ? m[1] : null; };
+
+// One file → { ok, name, sub } or { ok:false, reason }. `waiting` are the project's submissions
+// out for comment: { id, itemNo, drawingNo, stage, revision, round }. `known` are commenters
+// already used in the project's comment names (their spelling wins).
+function placeInboxFile(filename, { waiting, known = [], date }) {
+  const base = filename.replace(/\.pdf$/i, "");
+  // Drawing: the full number if the name has it, else the last run of 4+ digits ("34260")
+  let hits = waiting.filter((w) => tokenIn(base, w.drawingNo));
+  if (!hits.length) hits = waiting.filter((w) => { const sh = drawingShort(w.drawingNo); return sh && tokenIn(base, sh); });
+  const drawings = [...new Set(hits.map((w) => w.drawingNo))];
+  if (!drawings.length) return { ok: false, reason: "No drawing waiting for comments on this project matches the name. Check the drawing number, and that the drawing has been issued." };
+  if (drawings.length > 1) return { ok: false, reason: `The name matches more than one drawing waiting for comments (${drawings.join(", ")}). Save one PDF per drawing.` };
+  const drawingNo = drawings[0];
+  // Revision: the name's, if it has one, else the latest one out for comment
+  const tokens = base.toUpperCase().split(/[\s_()\[\],+]+|(?<=[A-Z0-9])-(?=[PC]\d)/).filter(Boolean);
+  const revs = [...new Set(tokens.filter((t) => INBOX_REV_RE.test(t)))];
+  // A stage in the name narrows it; otherwise the latest stage, then the latest revision
+  const named = [...new Set(tokens.map((t) => normalizeStage(t)).filter((t) => COMMENT_STAGES.includes(t)))];
+  const forDrawing = hits.filter((w) => w.drawingNo === drawingNo && (named.length !== 1 || w.stage === named[0]))
+    .sort((a, b) => VALID_STAGES.indexOf(b.stage) - VALID_STAGES.indexOf(a.stage) || String(b.revision).localeCompare(String(a.revision), "en", { numeric: true }));
+  if (!forDrawing.length) return { ok: false, reason: `${drawingNo} has nothing out for comment at ${named[0]}.` };
+  let sub = forDrawing[0];
+  if (revs.length > 1) return { ok: false, reason: `The name has more than one revision (${revs.join(", ")}).` };
+  if (revs.length === 1) {
+    sub = forDrawing.find((w) => String(w.revision || "").toUpperCase() === revs[0]);
+    if (!sub) return { ok: false, reason: `${drawingNo} ${revs[0]} isn't out for comment (waiting: ${forDrawing.map((w) => `${w.stage} ${w.revision}`).join(", ")}).` };
+  }
+  // Commenter: a name already used on the project, else the one word left that isn't the
+  // drawing number, revision, a date or a common word
+  const dwgBits = new Set(waiting.flatMap((w) => String(w.drawingNo).toUpperCase().split(/[-.]/)));
+  const words = base.split(/[\s_()\[\],+]+/).flatMap((t) => (tokenIn(t, drawingNo) ? [] : t.split("-"))).filter(Boolean)
+    .filter((t) => { const u = t.toUpperCase(); return !INBOX_NOISE.has(u) && !dwgBits.has(u) && !INBOX_REV_RE.test(u) && !/^\d+$/.test(u)
+      && !/^\d{1,2}[.]\d{1,2}[.]\d{2,4}$/.test(u) && !VALID_STAGES.includes(normalizeStage(u)) && !/^V\d+$/.test(u) && /[A-Z]/.test(u); });
+  const knownHit = known.find((k) => words.some((w) => w.toUpperCase() === k.toUpperCase()));
+  const commenter = knownHit || (words.length === 1 && /^[A-Za-z0-9&]{2,10}$/.test(words[0]) ? words[0].toUpperCase() : null);
+  if (!commenter) return { ok: false, reason: words.length ? `Couldn't tell who commented from: ${words.join(", ")}. Put their short name (e.g. F&P) in the file name.` : "Couldn't find who commented in the name. Put their short name (e.g. F&P) in the file name." };
+  const stageTag = sub.stage;
+  return { ok: true, sub, name: `${date}_${commenter}_${sub.itemNo}_${stageTag}_${sub.revision}_${drawingNo}.pdf` };
+}
+
+async function dropboxList(path) {
+  try {
+    const first = await dropboxCall("files/list_folder", { path, limit: 2000 });
+    if (first.skipped) return null;
+    const out = [...(first.entries || [])];
+    for (let page = first; page.has_more; ) { page = await dropboxCall("files/list_folder/continue", { cursor: page.cursor }); out.push(...(page.entries || [])); }
+    return out;
+  } catch (e) { if (/not_found/.test(e.body || "")) return []; throw e; }
+}
+async function dropboxWriteText(path, text) {
+  const { DROPBOX_APP_KEY: key } = process.env;
+  if (!key || !dbxToken) return;
+  await fetch("https://content.dropboxapi.com/2/files/upload", { method: "POST", headers: {
+    Authorization: `Bearer ${dbxToken.v}`, "Content-Type": "application/octet-stream",
+    "Dropbox-API-Arg": JSON.stringify({ path, mode: "overwrite", mute: true }).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")),
+  }, body: text });
+}
+const yymmdd = (iso) => { const d = new Date(iso || Date.now()); return d.toISOString().slice(2, 10).replace(/-/g, ""); };
+
+async function sortCommentInbox(notion) {
+  const projects = await dropboxList(`${DROPBOX_ROOT}/Drawing Submissions`);
+  if (projects === null) return { skipped: true, reason: "Dropbox isn't set up for Drawing Flow" };
+  const summary = { sorted: [], check: [] };
+  const inboxes = (await Promise.all(projects.filter((p) => p[".tag"] === "folder").map(async (p) => {
+    const inbox = `${p.path_display}/${FOLDER.CLIENT_COMMENTS}/${FOLDER.INBOX}`;
+    const files = (await dropboxList(inbox)).filter((e) => e[".tag"] === "file" && /\.pdf$/i.test(e.name));
+    return files.length ? { projectNo: p.name, folder: `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`, inbox, files } : null;
+  }))).filter(Boolean);
+  if (!inboxes.length) return summary;
+  const issued = await queryAll(notion, SUBMISSIONS_DB, { property: "Status", select: { equals: "Issued" } });
+  for (const box of inboxes) {
+    const waiting = issued.map((pg) => {
+      const stage = getProp(pg, "Stage", "select");
+      const { taskCode, drawingNo } = parseSubmissionTitle(getProp(pg, "Submission", "title"), stage);
+      const m = String(taskCode || "").match(/^(.*)-(\d{1,4}(?:_\d{1,2})?)$/);
+      return { id: pg.id, projectNo: m ? m[1] : null, itemNo: m ? m[2] : null, drawingNo, stage,
+               revision: getProp(pg, "Revision", "select"), round: getProp(pg, "QA Round", "number") };
+    }).filter((w) => w.projectNo && w.projectNo.toLowerCase() === box.projectNo.toLowerCase() && w.drawingNo && w.revision
+      && COMMENT_STAGES.includes(w.stage) && !(getProp(issued.find((pg) => pg.id === w.id), "No Client Approval", "checkbox")));
+    // Commenters already used on this project, so "f&p" in a name becomes "F&P"
+    const named = [...(await dropboxList(box.folder)), ...(await dropboxList(`${box.folder}/${FOLDER.REVIEWED}`))];
+    const known = [...new Set(named.map((e) => parseClientCommentName(e.name.replace(/^R_/i, "").replace(/\.pdf$/i, ""))).filter((x) => x.ok).map((x) => x.commenter))];
+    const taken = new Set(named.map((e) => e.name.toLowerCase()));
+    for (const f of box.files) {
+      let r = placeInboxFile(f.name, { waiting, known, date: yymmdd(f.server_modified) });
+      if (r.ok && taken.has(r.name.toLowerCase())) r = { ok: false, reason: `05_Client Comments already has ${r.name}. If these are new comments, rename one of them.` };
+      try {
+        if (r.ok) {
+          await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.folder}/${r.name}`, autorename: false });
+          taken.add(r.name.toLowerCase());
+          summary.sorted.push({ from: f.name, to: r.name });
+        } else {
+          await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.inbox}/${FOLDER.INBOX_CHECK}/${f.name}`, autorename: true });
+          await dropboxWriteText(`${box.inbox}/${FOLDER.INBOX_CHECK}/${f.name.replace(/\.pdf$/i, "")} - why.txt`, `${f.name}\n\n${r.reason}\n\nFix the name and save it back into 00_Inbox.\n`);
+          summary.check.push({ file: f.name, reason: r.reason });
+          try { await addNotification({ type: "warning", filename: f.name, message: `Comment inbox (${box.projectNo}): ${r.reason} Moved to 00_Inbox/Check.` }); } catch {}
+        }
+      } catch (err) { summary.check.push({ file: f.name, reason: err.message }); }
+    }
+  }
+  return summary;
+}
 
 // Issue (Dec 2026): Drawing Flow moves the drawing's files itself — the PDF, DWGs and anything
 // else carrying the drawing number in Ready For Issue — to 04_Issued in ONE Dropbox request
@@ -2790,9 +2909,18 @@ module.exports = function mountDrawingFlow(app, notion) {
   // Notion's {Stage} Comments field, independent of any `R_` prefix on disk. Replaces continuous
   // folder-watching (saves Make credits).
 
+  // POST /api/df/sort-comment-inbox — sort every project's 00_Inbox now (also runs before each
+  // scheduled scan). Returns what was renamed and what went to Check.
+  app.post("/api/df/sort-comment-inbox", async (req, res) => {
+    try { res.json({ ok: true, ...(await sortCommentInbox(notion)) }); }
+    catch (err) { console.error("[sort-comment-inbox]", err); res.status(500).json({ ok: false, error: err.message }); }
+  });
+
   app.post("/api/df/scan-comments", async (req, res) => {
     const webhookUrl = process.env.MAKE_CR_INGEST_WEBHOOK || process.env.MAKE_ACTIONS_WEBHOOK;
     if (!webhookUrl) return res.status(500).json({ ok: false, error: "MAKE_CR_INGEST_WEBHOOK / MAKE_ACTIONS_WEBHOOK env var not set" });
+    // Sort the inboxes first, so their files are in place when Make lists 05_Client Comments
+    try { await sortCommentInbox(notion); } catch (err) { console.warn("[scan-comments] inbox sort failed:", err.message); }
     await fireWebhook(webhookUrl, { action: "cr-ingest", requestedAt: now() });
     res.json({ ok: true });
   });
@@ -2824,6 +2952,8 @@ module.exports = function mountDrawingFlow(app, notion) {
       // Already-reviewed files (moved to Reviewed/ with R_) are never re-ingested, and C01 returns
       // ({Item}_{Stage}_{Rev}_{DrawingNo}_{Grade}_{YYMMDD}.pdf in 05_Client Comments, or a legacy
       // Grade Returns/ folder) aren't client comments at all.
+      // The inbox is sorted (renamed and moved up) before the scan; nothing there is ingested as-is
+      if (/\/00_inbox\//i.test(pathStr)) return res.json({ ok: true, skipped: true, reason: "in 00_Inbox, waiting to be sorted" });
       if (name.toUpperCase().startsWith(REVIEWED_PREFIX) || /\/reviewed\//i.test(pathStr)) {
         return res.json({ ok: true, skipped: true, reason: "already reviewed" });
       }
@@ -4544,3 +4674,6 @@ module.exports = function mountDrawingFlow(app, notion) {
   });
 
 };
+
+// The comment inbox sorter, for the scheduled scan (netlify/functions/scan-comments-cron.js)
+module.exports.sortCommentInbox = sortCommentInbox;
