@@ -306,6 +306,42 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.strictEqual(feed[0].type, "error"); assert.match(feed[0].message, /no Issued S4 submission at P01/);
   ok("cr-ingest: no Issued submission at the filename's stage → flagged in the feed");
 
+  // Late comments: the rev was graded before the scan saw the PDF. An earlier scan has
+  // already logged it on the MDS (the dedupe case), so this is the tidy-up pass: attach
+  // it to the graded submission, file it in Reviewed/, and warn rather than error.
+  const lateName = `261123_AXS_003_S5_P02_${DWG}.pdf`;
+  const gradedSub = (notified) => ({ id: "subG", properties: { ...issued("subG", "S5", "P02").properties,
+    "Status": sel("Graded"), "Client Grade": sel("B"), "DT Notified": { checkbox: notified }, "Comment Paths": rt("") } });
+  submissions = [gradedSub(true)];
+  pages.dwg1.properties["S5 Comments"] = rt(lateName);
+  updates.length = 0; feed.length = 0; webhooks.length = 0;
+  r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/${lateName}` } });
+  assert.strictEqual(r.json.late, true); assert.strictEqual(r.json.submissionId, "subG");
+  assert.strictEqual(updates.find((u) => u.page_id === "subG").properties["Comment Paths"].rich_text[0].text.content,
+    `Drawing Submissions/24-367/05_Client Comments/Reviewed/R_${lateName}`);
+  assert.ok(!updates.find((u) => u.page_id === "dwg1"), "already on the MDS — not appended twice");
+  const lateMove = hook("move-files");
+  assert.strictEqual(lateMove.reason, "late-comments"); assert.match(lateMove.moves[0].to, /\/Reviewed\/R_261123_AXS/);
+  assert.strictEqual(feed[0].type, "warning"); assert.match(feed[0].message, /after it was graded B/); assert.match(feed[0].message, /send the DT this PDF/);
+  ok("cr-ingest: comments for an already-graded rev → attached, filed in Reviewed, warning not error");
+
+  submissions = [gradedSub(false)];
+  delete pages.dwg1.properties["S5 Comments"];
+  updates.length = 0; feed.length = 0;
+  r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/${lateName}` } });
+  assert.strictEqual(r.json.late, true);
+  assert.ok(updates.find((u) => u.page_id === "dwg1").properties["S5 Comments"], "first sighting is still logged on the MDS");
+  assert.match(feed[0].message, /linked in the grade email/);
+  ok("cr-ingest: late comments before the grade email → logged on the MDS and linked when it goes");
+
+  // A graded rev at a different revision is not a match — still the plain error.
+  submissions = [{ ...gradedSub(true), properties: { ...gradedSub(true).properties, "Revision": sel("P01") } }];
+  feed.length = 0;
+  r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/${lateName}` } });
+  assert.ok(!r.json.late); assert.strictEqual(feed[0].type, "error");
+  delete pages.dwg1.properties["S5 Comments"];
+  ok("cr-ingest: graded at another rev → not treated as late comments");
+
   // Bad name → clear feed message
   feed.length = 0;
   r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/260604_F&P_003_S6_P01_${DWG}.pdf` } });
@@ -374,6 +410,19 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   const aDue = new Date(aUpd["Revision Due"].date.start);
   assert.ok(aDue.getDay() !== 0 && aDue.getDay() !== 6, "working days only");
   ok("log-status: S5 grade A stamps Revision Due for the next stage");
+
+  // A late grade for an older revision (P02 graded after the drawing has moved on to P03)
+  // stays on the submission but must not overwrite the drawing's S5 Status / Date / Drawing Status.
+  pages.dwg1.properties["Rev"] = sel("P03");
+  submissions = [issued("subOld", "S5", "P02")];
+  updates.length = 0;
+  r = await call("PATCH /api/df/submissions/:id/log-status", { params: { id: "subOld" }, body: { grade: "C", returnDate: "2026-11-02" } });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.strictEqual(updates.find((u) => u.page_id === "subOld").properties["Client Grade"].select.name, "C");
+  const oldDwg = updates.find((u) => u.page_id === "dwg1")?.properties || {};
+  assert.ok(!oldDwg["S5 Status"] && !oldDwg["S5 Status Date"] && !oldDwg["Drawing Status"], `drawing overwritten: ${JSON.stringify(oldDwg)}`);
+  delete pages.dwg1.properties["Rev"];
+  ok("log-status: a late grade for an older revision leaves the drawing's status alone");
 
   // A4.5 Rejected → 05_Client Comments with the grade-return name
   submissions = [issued("subC", "A4.5", "C01", { "Submission": title(`24-367-003_${DWG}_A4.5_R1`),

@@ -1065,6 +1065,7 @@ main {
 .notif-success .notif-icon { background: var(--success2); }
 .notif-skip    .notif-icon { background: var(--warning); }
 .notif-error   .notif-icon { background: var(--danger2); }
+.notif-warning .notif-icon { background: var(--warning); }
 
 .notif-row-body, .notif-toast-body { min-width: 0; flex: 1; }
 

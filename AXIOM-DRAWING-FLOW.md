@@ -558,3 +558,10 @@ Toolbar toggle **Design | Production**. A4.5 drawings are the client-facing manu
 - Sign-off Drawing Status at send-grade-emails: A4.5 Approved → Schedule, PRD Approved → In Production. AB Approved also sets Production Stage Complete.
 - `GET /api/df/production-stages` (stages + routes), `POST /api/df/drawings/:drawingId/production {to, woDate?}`, `POST /api/df/items/:itemId/route {route}`. `/api/df/submissions` also serves `Schedule` and `Complete`.
 - The Submissions **Manual Move** checkbox from the first version is unused and can be deleted.
+
+
+### Comments that arrive after the grade (2 Dec 2026)
+
+If a client comment PDF lands for a revision that has already been graded (graded from the client's email before the scan saw the file), cr-ingest no longer stops at "no Issued submission". It finds the **Graded** submission at the same stage and revision, logs the PDF on the MDS `{Stage} Comments` if it isn't there yet, adds the `Reviewed/R_` path to the submission's `Comment Paths`, and fires `move-files` (`reason: "late-comments"`) to file it in `Reviewed/`. The feed shows a **warning** saying whether the grade email has already gone (forward the PDF to the DT) or not (it will be linked when sent). This check runs before the dedupe, so a file an earlier scan logged but left loose in `05_Client Comments` is tidied on the next scan.
+
+The Review Comments column now uses comments logged at the submission's **own stage and revision**. It used to treat a drawing as commented if any comment stage had entries, so an A4.5 went straight to Review Comments on the strength of its S4/S5 comments.

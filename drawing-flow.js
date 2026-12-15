@@ -406,6 +406,19 @@ function computeSignedOffMove(rawPath) {
 }
 
 // Notion rich_text segments are capped at 2000 chars — split long newline lists across segments.
+// Whether a drawing's `<stage> Comments` text holds a comment for this revision. Comment
+// files carry the rev as its own token — `260604_F&P_200_S4_P01_...` or the older
+// `F&P_260721_..._P02.pdf` — so the test is the rev bounded by `_`, `.`, space or an end.
+// No revision on the submission means no way to tell, so any comment counts, as before.
+function hasCommentsForRev(byDrawing, drawingIds, revision) {
+  if (!byDrawing || !drawingIds?.length) return false;
+  const rev = String(revision || "").trim();
+  const re = rev ? new RegExp(`(^|[_.\\s])${rev.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([_.\\s,]|$)`, "i") : null;
+  return drawingIds.some((did) => {
+    const text = byDrawing.get(did);
+    return !!text && (!re || re.test(text));
+  });
+}
 function richTextChunks(str, max = 1900) {
   const out = [];
   for (let i = 0; i < (str || "").length; i += max) out.push({ type: "text", text: { content: str.slice(i, i + max) } });
@@ -561,6 +574,14 @@ function itemNoFromTaskName(taskName) {
   return m ? padItemNo(m[1]) : null;
 }
 const REV_RE      = /^[A-Z]{1,2}\d{1,3}[A-Z]?$/; // P01, C01, P01A
+// Is revision `a` later than `b`? Only within the same series (P vs P, C vs C); otherwise
+// unknown → false. P04 > P03, P03A > P03.
+function revLater(a, b) {
+  const m = x => /^([A-Z]{1,2})(\d{1,3})([A-Z]?)$/.exec(String(x || "").toUpperCase());
+  const ra = m(a), rb = m(b);
+  if (!ra || !rb || ra[1] !== rb[1]) return false;
+  return Number(ra[2]) !== Number(rb[2]) ? Number(ra[2]) > Number(rb[2]) : ra[3] > rb[3];
+}
 const INITIALS_RE = /^[A-Z]{2,4}$/;              // GF, AI
 const DRAWING_NO_RE = /^[A-Z0-9][A-Z0-9.\-]*$/i;  // EIT-TMJ-AA-B2-D-I-45120
 
@@ -1872,12 +1893,22 @@ module.exports = function mountDrawingFlow(app, notion) {
       // S4 Comments, is under 60 rows).
       const stagesPresent = [...new Set(results.map((pg) => getProp(pg, "Stage", "select")).filter(Boolean))];
 
-      const commentedDrawings = new Set();
+      // Keyed by stage, and holding the comment text rather than a bare id. It used to be one
+      // flat Set across every stage, so a drawing carrying S4 or S5 comments was flagged the
+      // moment its A4.5 went out — both 233 C01s landed in Review Comments on the day they
+      // were issued. A flag now needs comments logged at the submission's own stage AND
+      // naming its own revision; an earlier rev's comments at the same stage don't count.
+      const commentsByStage = new Map(); // stage → Map(drawingId → comment text)
       if (statusFilter === "Issued" && DRAWINGS_DB) {
         for (const st of stagesPresent.filter((x) => COMMENT_STAGES.includes(x))) {
           try {
+            const byDrawing = new Map();
             (await queryAll(notion, DRAWINGS_DB, { property: `${st} Comments`, rich_text: { is_not_empty: true } }))
-              .forEach((d) => commentedDrawings.add(d.id));
+              .forEach((d) => {
+                const text = (getProp(d, `${st} Comments`, "rich_text") || "").trim();
+                if (text) byDrawing.set(d.id, text);
+              });
+            commentsByStage.set(st, byDrawing);
           } catch (err) {
             // A failed lookup means no badge on those cards, not a failed queue.
             console.warn(`[submissions] ${st} Comments lookup failed:`, err.message);
@@ -1912,7 +1943,7 @@ module.exports = function mountDrawingFlow(app, notion) {
         // consulting the MDS at all; the set covers the rest.
         const hasComments = statusFilter === "Issued" &&
           (getProp(page, "Ball In Court", "select") === "DM" ||
-           drawingIds.some((did) => commentedDrawings.has(did)));
+           hasCommentsForRev(commentsByStage.get(stage), drawingIds, getProp(page, "Revision", "select")));
 
         // Sketches issued straight to a supplier never go out for client approval. The card
         // needs this *before* Issue is pressed (it says where the drawing is going) and
@@ -2745,6 +2776,62 @@ module.exports = function mountDrawingFlow(app, notion) {
         return res.json({ ok: true, matched: false, note: message });
       }
 
+      // Late comments: the PDF names a revision that is no longer out with the client
+      // because the DM has already graded it (often straight from the client's email,
+      // before the scan picked the file up). There is no card to move, but the comments
+      // still belong to that submission. Attach them to it, file the PDF in Reviewed/ the
+      // way Log Status would have, and tell the DM whether the DT has seen them yet.
+      // This runs before the dedupe below on purpose: a file that an earlier scan logged
+      // to the MDS but left loose in 05_Client Comments gets tidied on the next scan.
+      if (!target && revision) {
+        const graded = (await queryAll(notion, SUBMISSIONS_DB, {
+          and: [
+            { property: "Drawing",  relation: { contains: drawing.id } },
+            { property: "Status",   select:   { equals: "Graded"     } },
+            { property: "Stage",    select:   { equals: stage        } },
+            { property: "Revision", select:   { equals: revision     } },
+          ],
+        })).sort(byRound)[0] ?? null;
+        const move = graded ? computeReviewedMove(pathStr) : null;
+        if (graded && move) {
+          const lateProp = `${stage} Comments`;
+          const lateRT   = drawing.properties?.[lateProp]?.rich_text ?? [];
+          const lateText = lateRT.map((r) => r.text?.content ?? "").join("").toLowerCase();
+          if (!lateText.includes(name.replace(/^R_/i, "").toLowerCase())) {
+            const sep = lateRT.length ? [{ type: "text", text: { content: ", " } }] : [];
+            const seg = { type: "text", text: { content: name, link: shareLink ? { url: shareLink } : null } };
+            const revProp = `${stage} Client Reviewers`;
+            const ms = drawing.properties?.[revProp]?.multi_select ?? [];
+            await notion.pages.update({ page_id: drawing.id, properties: {
+              [lateProp]: { rich_text: [...lateRT, ...sep, seg] },
+              [revProp]:  { multi_select: ms.some((o) => o.name === clientAcronym)
+                ? ms.map((o) => ({ name: o.name }))
+                : [...ms.map((o) => ({ name: o.name })), { name: clientAcronym }] },
+            }});
+          }
+          const reviewedShort = toShortDropboxPath(move.to);
+          const paths = readPathList(graded, "Comment Paths");
+          const base  = name.replace(/^R_/i, "").toLowerCase();
+          if (!paths.some((p) => p.toLowerCase().replace(/^.*\//, "").replace(/^r_/, "") === base)) paths.push(reviewedShort);
+          await notion.pages.update({ page_id: graded.id, properties: {
+            "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) },
+          }});
+          await fireWebhook(process.env.MAKE_ACTIONS_WEBHOOK, {
+            action: "move-files", reason: "late-comments", submissionId: graded.id, moves: [move],
+          });
+          const lateGrade = getProp(graded, "Client Grade", "select") || "NA";
+          const notified  = getProp(graded, "DT Notified", "checkbox") ?? false;
+          const message   = `Client comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} arrived after it was graded ${lateGrade} — ` +
+            `attached to that submission and filed in Reviewed. ` +
+            (notified ? "The grade email has already gone, so send the DT this PDF."
+                      : "They'll be linked in the grade email when you send it.");
+          await addNotification({ type: "warning", filename: name, message });
+          console.log(`[cr-ingest] late comments ${name} → graded ${drawingNo} ${stage} ${revision}`);
+          return res.json({ ok: true, matched: true, late: true, drawingId: drawing.id, submissionId: graded.id,
+                            stage, clientAcronym, drawingNo, itemNo, revision, dtNotified: notified, moved: move.to });
+        }
+      }
+
       const commentProp  = `${stage} Comments`;
       const reviewerProp = `${stage} Client Reviewers`;
 
@@ -3393,7 +3480,16 @@ module.exports = function mountDrawingFlow(app, notion) {
     for (const drawingId of drawingIds) {
       try {
         const mdsProps = {};
-        if (!deferDrawingStatus) mdsProps["Drawing Status"] = { select: { name: drawingStatus } };
+        // A grade logged late for an older revision (e.g. P03 graded after P04 has gone out)
+        // must not overwrite the drawing's current status: the grade stays on the submission,
+        // and only the comment note is added to the drawing.
+        let superseded = false;
+        try {
+          const cur = getProp(await notion.pages.retrieve({ page_id: drawingId }), "Rev", "select");
+          superseded = !!revision && revLater(cur, revision);
+          if (superseded) console.warn(`[log-status] ${revision} graded after ${cur} on ${drawingId}: drawing status left as is`);
+        } catch (_e) { /* can't read the drawing: write as before */ }
+        if (!deferDrawingStatus && !superseded) mdsProps["Drawing Status"] = { select: { name: drawingStatus } };
         // The as-built is accepted: the drawing's production journey is over too.
         if (isTerminalAB) mdsProps["Production Stage"] = { select: { name: "Complete" } };
         if (commentProp && stampedNote) {
@@ -3411,13 +3507,13 @@ module.exports = function mountDrawingFlow(app, notion) {
         // the drawing never reached the reviewer.
         // Nor for a sketch outcome: "Revise" is not an A/B/C and has no business in the
         // stage's client-status column, even when the sketch carries an S4 number.
-        if (stageMap.statusField && !isQaRejected(grade) && !sketchFlow) {
+        if (stageMap.statusField && !isQaRejected(grade) && !sketchFlow && !superseded) {
           mdsProps[stageMap.statusField] = { select: { name: grade } };
         }
         // Status Date uses the project-system return date (or today if not provided).
         // A4.5 is the exception: C01 Sign Off is a sign-off date, so it is only set when
         // Approved. PRD Status Date is a plain status date and writes on both outcomes.
-        if (stageMap.dateField && !isQaRejected(grade) && !sketchFlow && !(stage === "A4.5" && grade !== "Approved")) {
+        if (stageMap.dateField && !isQaRejected(grade) && !sketchFlow && !superseded && !(stage === "A4.5" && grade !== "Approved")) {
           mdsProps[stageMap.dateField] = { date: { start: statusDate } };
         }
         if (Object.keys(mdsProps).length) {
