@@ -105,10 +105,10 @@ const notion = {
 const routes = {};
 const app = new Proxy({}, { get: (_t, m) => (path, h) => { routes[`${m.toUpperCase()} ${path}`] = h; } });
 mod.exports(app, notion);
-const call = async (key, { body = {}, params = {} } = {}) => {
+const call = async (key, { body = {}, params = {}, query = {} } = {}) => {
   let status = 200, json;
   const res = { status(c) { status = c; return res; }, json(j) { json = j; return res; } };
-  await routes[key]({ body, params, query: {} }, res);
+  await routes[key]({ body, params, query }, res);
   return { status, json };
 };
 const hook = (action) => webhooks.filter((w) => w.body.action === action).pop()?.body;
@@ -780,10 +780,33 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
     "the A4.5 Rejected block names the renamed grade-return PDF");
   assert.ok(gsAll.includes(`004_A4.5_C01_${DWG}_GF.pdf`),
     "the signed-off block names the file, unchanged");
-  assert.ok(!/<a href/.test(gsAll), "the grade email carries no hyperlink, only filenames");
+  assert.ok(!/<a href/.test(gsAll), "no hyperlink to a file, only filenames (these submissions have no item)");
   assert.ok(!/\{Item\}_\{Stage\}/.test(gsAll),
     "a naming pattern is not a filename — the DT gets the actual name");
   ok("grade email: names the exact return file per drawing, no links");
+
+  // With an item, each row links to that item's board on the Sheet Wall, where the DM's markups are
+  const item = "11111111222233334444555555555555";
+  submissions = [
+    { id: "g7", properties: { "Status": sel("Graded"), "DT Notified": { checkbox: false }, "Stage": sel("S4"), "Client Grade": sel("B"), "Revision": sel("P01"),
+      "Submission": title(`24-367-003_${DWG}_S4_R1`), "DT": rel("dtAI"), "Drawing": rel(), "Item": rel(item),
+      "Comment Paths": rt(`Drawing Submissions/24-367/05_Client Comments/Reviewed/R_260910_MC_003_S4_P01_${DWG}.pdf`) } },
+  ];
+  webhooks.length = 0;
+  await call("POST /api/df/send-grade-emails", { body: {} });
+  const withItem = hook("grade-summary").folderBlocks.map((f) => f.drawingsHtml).join("");
+  assert.ok(withItem.includes(`href="https://sheet-wall.netlify.app/?item=${item}"`), withItem);
+  ok("grade email: links each drawing to its item board on the Sheet Wall");
+
+  // The Sheet Wall's item board asks for one item's submissions, with the grades each accepts
+  submissions = [
+    { id: "s1", properties: { "Status": sel("Issued"), "Stage": sel("S4"), "Revision": sel("P01"), "Submission": title(`24-367-003_${DWG}_S4_R1`), "DT": rel("dtAI"), "Drawing": rel(), "Item": rel(item) } },
+    { id: "s2", properties: { "Status": sel("Issued"), "Stage": sel("S4"), "Revision": sel("P01"), "Submission": title(`24-367-004_${DWG}_S4_R1`), "DT": rel("dtAI"), "Drawing": rel(), "Item": rel("otheritem0000000000000000000000") } },
+  ];
+  r = await call("GET /api/df/submissions", { query: { status: "Issued", item } });
+  assert.strictEqual(JSON.stringify(r.json.submissions.map((x) => x.id)), JSON.stringify(["s1"]));
+  assert.strictEqual(JSON.stringify(r.json.submissions[0].grades), JSON.stringify(["A", "B", "C", "NA", "QA Rejected"]));
+  ok("submissions: ?item= gives one item's, with the grades each accepts");
 
   // Drawing Status is finalised here, and Approved differs by stage:
   //   A4.5 → Schedule (signed off; the Production tab decides what comes next)

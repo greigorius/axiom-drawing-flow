@@ -1119,6 +1119,11 @@ function makeDTResolver(notion) {
 // here would race the response and frequently get cut off mid-request, silently dropping
 // the trigger to Make. (This was confirmed as the cause of "Scan Comments" intermittently
 // not triggering — the request usually didn't get a chance to leave before the function froze.)
+// The item's board on the Sheet Wall, where the DM reviews client comments and marks them up.
+// The DT grade email links to it; the Sheet Wall opens the board linked to that Notion item.
+const SHEET_WALL_URL = (process.env.SHEET_WALL_URL || "https://sheet-wall.netlify.app").replace(/\/+$/, "");
+const sheetWallItemUrl = (itemId) => `${SHEET_WALL_URL}/?item=${encodeURIComponent(String(itemId).replace(/-/g, ""))}`;
+
 // Direct Dropbox calls, for the few file jobs that don't go through Make (the client upload copy).
 // Uses the same Dropbox app settings as the Sheet Wall: DROPBOX_APP_KEY, DROPBOX_APP_SECRET and
 // DROPBOX_REFRESH_TOKEN. Without them, nothing is copied and Issue carries on as before.
@@ -1924,9 +1929,12 @@ module.exports = function mountDrawingFlow(app, notion) {
     const validStatuses = ["Submitted", "Approved", "Awaiting Issue", "Issued", "Rejected", "Graded", "Schedule", "Complete"];
     if (!validStatuses.includes(statusFilter)) return res.status(400).json({ error: `Invalid status: ${statusFilter}` });
 
+    // ?item={taskId} narrows the list to one item (the Sheet Wall's item board asks this way)
+    const itemFilter = typeof req.query.item === "string" && /^[0-9a-f-]{32,36}$/i.test(req.query.item) ? req.query.item : null;
     try {
+      const statusQuery = { property: "Status", select: { equals: statusFilter } };
       const results = await queryAll(notion, SUBMISSIONS_DB,
-        { property: "Status", select: { equals: statusFilter } },
+        itemFilter ? { and: [statusQuery, { property: "Item", relation: { contains: itemFilter } }] } : statusQuery,
         [{ property: "BIC Since", direction: "ascending" }]
       );
 
@@ -2017,6 +2025,8 @@ module.exports = function mountDrawingFlow(app, notion) {
           clientGrade: getProp(page, "Client Grade", "select"),
           dtNotified:  getProp(page, "DT Notified",  "checkbox") ?? false,
           hasComments,
+          // The grades Log Status accepts for this one (sketches have their own outcomes)
+          grades:      gradesFor(stage, drawingNo),
         };
       });
 
@@ -2419,6 +2429,7 @@ module.exports = function mountDrawingFlow(app, notion) {
           completionDate,
           revisionDays,
           drawingIds,
+          itemId: (getProp(page, "Item", "relation") || [])[0] || null,
         };
       }));
 
@@ -2461,7 +2472,9 @@ module.exports = function mountDrawingFlow(app, notion) {
               <td style="padding:4px 8px;color:#333;">${d.drawingNo || "—"}${
                 (d.returnFiles || []).map((f) =>
                   `<div style="font-size:11px;color:#888;font-family:monospace;">${escapeHtml(f)}</div>`
-                ).join("")}</td>
+                ).join("")}${d.itemId
+                ? `<div style="font-size:11px;margin-top:2px;"><a href="${sheetWallItemUrl(d.itemId)}" style="color:#3b5bdb;">See the DM's markups on the Sheet Wall</a></div>`
+                : ""}</td>
               <td style="padding:4px 8px;color:#555;">${d.stage}</td>
               <td style="padding:4px 8px;color:#555;">${d.revision}</td>
               <td style="padding:4px 8px;font-weight:600;color:#333;">${d.grade}</td>
