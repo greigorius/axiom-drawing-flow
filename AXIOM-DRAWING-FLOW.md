@@ -576,6 +576,12 @@ cockpit's Scan Comments) Drawing Flow sorts every project's inbox:
   else the one word left once the drawing number, revision, dates and words like "comments" are
   taken out. If that isn't clear, Check.
 - **Date**: the day the file was saved.
+- **Past comments** (Dec 2026): a file for a drawing that isn't out for comment, or for an earlier
+  revision, is filed against that earlier round — a graded or complete submission at the
+  revision in the name, or, for rounds from before Drawing Flow, the MDS drawing (item from its
+  Item relation; stage from the name, or A4.5 for a C revision). The revision must be in the
+  name. At the scan, comments for a round the drawing has moved past (MDS Rev is later) are
+  logged on the MDS and filed in `Reviewed/` with a success message, not a warning.
 
 The file is renamed `{YYMMDD}_{Commenter}_{Item}_{Stage}_{Rev}_{DrawingNo}.pdf` and moved up into
 05_Client Comments, where the scan picks it up as usual. Anything it can't place goes to

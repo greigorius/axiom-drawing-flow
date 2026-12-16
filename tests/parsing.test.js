@@ -235,6 +235,18 @@ ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`$
     assert.strictEqual(n(`34260 Axis markup.pdf`), `261215_AXS_024_S5_P03_${D1}.pdf`);
     assert.strictEqual(n(`Laing O Rourke - 34260 - P03.pdf`), `261215_LOR_024_S5_P03_${D1}.pdf`);
     assert.strictEqual(n(`wsp_34261.pdf`), `261215_WSP_024_S5_P03_${D2}.pdf`); });
+  ok("inbox: past comments (an earlier round) are filed when the name gives the revision", () => {
+    const past = [{ itemNo: "024", drawingNo: D1, stage: "S4", revision: "P01" }, { itemNo: "024", drawingNo: D2, stage: "S4", revision: "P02" }];
+    const r = t.placeInboxFile(`FOS ${D1} P01.pdf`, { waiting, past, known: [], date: "261216" });
+    assert.strictEqual(r.ok, true, r.reason); assert.strictEqual(r.past, true);
+    assert.strictEqual(r.name, `261216_F&P_024_S4_P01_${D1}.pdf`);
+    // a drawing with nothing out now, rev named → filed as past
+    const r2 = t.placeInboxFile(`AXS ${D2}_P02.pdf`, { waiting: waiting.filter((w) => w.drawingNo !== D2), past, known: [], date: "261216" });
+    assert.strictEqual(r2.name, `261216_AXS_024_S4_P02_${D2}.pdf`);
+    // …but without the revision it can't tell which round
+    assert.match(t.placeInboxFile(`AXS ${D2}.pdf`, { waiting: [], past, known: [], date: "261216" }).reason, /past comments\. Add the revision/);
+    // a revision never issued → Check
+    assert.match(t.placeInboxFile(`AXS ${D2} P07.pdf`, { waiting: [], past, known: [], date: "261216" }).reason, /no record of it being issued/); });
   ok("inbox: names as downloaded from the client system (Dec 2026)", () => {
     const P = "EIT-TMJ-AA-B3-D-I-", w = [
       { itemNo: "200", drawingNo: P + "24210", stage: "S4", revision: "P02" },
@@ -247,9 +259,9 @@ ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`$
   ok("inbox: two usual commenters in one name → Check", () => assert.match(place(`FOS WSP ${D1}.pdf`).reason, /more than one commenter/));
   ok("inbox: two drawings in one name → Check", () => assert.match(place("F&P 34260 and 34261.pdf").reason, /more than one drawing/));
   ok("inbox: a rev that isn't out → Check", () => assert.match(place(`F&P ${D1} P01.pdf`).reason, /isn't out for comment/));
-  ok("inbox: unknown drawing → Check", () => assert.match(place("F&P 99999.pdf").reason, /No drawing waiting/));
+  ok("inbox: unknown drawing → Check", () => assert.match(place("F&P 99999.pdf").reason, /No drawing on this project/));
   ok("inbox: no commenter → Check", () => assert.match(place(`${D1} P03.pdf`).reason, /who commented/));
   ok("inbox: two candidate commenters → Check", () => assert.match(place(`Smith Jones ${D1}.pdf`, []).reason, /Couldn't tell who commented from: Smith, Jones/));
-  ok("inbox: …4513 does not match …45130", () => assert.match(t.placeInboxFile("F&P 4513.pdf", { waiting, known: ["F&P"], date: "261215" }).reason, /No drawing waiting/));
+  ok("inbox: …4513 does not match …45130", () => assert.match(t.placeInboxFile("F&P 4513.pdf", { waiting, known: ["F&P"], date: "261215" }).reason, /No drawing on this project/));
 }
 console.log(`\n${n} tests passed`);

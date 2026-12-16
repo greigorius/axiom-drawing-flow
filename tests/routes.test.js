@@ -374,6 +374,24 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   delete pages.dwg1.properties["S5 Comments"];
   ok("cr-ingest: graded at another rev → not treated as late comments");
 
+  // Past comments: the drawing has moved on (MDS now at P03). With no submission record for
+  // P01 (before Drawing Flow) → logged on the MDS and filed in Reviewed, a success not an error.
+  pages.dwg1.properties["Rev"] = sel("P03");
+  submissions = []; updates.length = 0; feed.length = 0; webhooks.length = 0;
+  r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/260604_F&P_003_S4_P01_${DWG}.pdf` } });
+  assert.strictEqual(r.json.past, true, JSON.stringify(r.json));
+  assert.ok(updates.find((u) => u.page_id === "dwg1").properties["S4 Comments"], "logged on the MDS");
+  assert.strictEqual(hook("move-files").reason, "past-comments"); assert.match(hook("move-files").moves[0].to, /\/Reviewed\/R_260604_F&P/);
+  assert.strictEqual(feed[0].type, "success"); assert.match(feed[0].message, /Past comments \(F&P\).*now at P03/);
+  ok("cr-ingest: past comments with no submission record → logged and filed in Reviewed");
+  // …and a graded earlier round: filed against it, for the record, not "send the DT this PDF"
+  submissions = [{ ...gradedSub(true), properties: { ...gradedSub(true).properties, "Stage": sel("S4"), "Revision": sel("P01") } }];
+  delete pages.dwg1.properties["S4 Comments"]; feed.length = 0;
+  r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/260604_F&P_003_S4_P01_${DWG}.pdf` } });
+  assert.strictEqual(r.json.late, true); assert.strictEqual(feed[0].type, "success"); assert.doesNotMatch(feed[0].message, /send the DT/);
+  ok("cr-ingest: comments for a graded earlier round → filed for the record");
+  delete pages.dwg1.properties["Rev"]; delete pages.dwg1.properties["S4 Comments"];
+
   // Bad name → clear feed message
   feed.length = 0;
   r = await call("POST /api/df/cr-ingest", { body: { filePath: `${R}/24-367/05_Client Comments/260604_F&P_003_S6_P01_${DWG}.pdf` } });

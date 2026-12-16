@@ -1191,46 +1191,69 @@ const COMMENTERS = [
 const tokenIn = (text, tok) => new RegExp(`(^|[^A-Z0-9])${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Z0-9]|$)`, "i").test(text);
 const drawingShort = (dwg) => { const m = String(dwg).match(/(\d{4,})(?!.*\d)/); return m ? m[1] : null; };
 
-// One file → { ok, name, sub } or { ok:false, reason }. `waiting` are the project's submissions
-// out for comment: { id, itemNo, drawingNo, stage, revision, round }. `known` are commenters
-// already used in the project's comment names (their spelling wins).
-function placeInboxFile(filename, { waiting, known = [], date }) {
+// One file → { ok, name, sub, past } or { ok:false, reason }. `waiting` are the project's
+// submissions out for comment: { itemNo, drawingNo, stage, revision }. `past` are earlier rounds
+// (graded or complete, or known only from the MDS), for comments filed after the event: those
+// need the revision in the name. `known` are commenters already used in the project's names.
+const revRank = (rev) => { const m = String(rev || "").toUpperCase().match(/^([A-Z]+)(\d+)/); return m ? (m[1] === "P" ? 0 : m[1] === "C" ? 1000 : 2000) + Number(m[2]) : -1; };
+function matchDrawing(base, list) {
+  let hits = list.filter((w) => tokenIn(base, w.drawingNo));
+  if (!hits.length) hits = list.filter((w) => { const sh = drawingShort(w.drawingNo); return sh && tokenIn(base, sh); });
+  return hits;
+}
+function placeInboxFile(filename, { waiting, past = [], known = [], date }) {
   const base = filename.replace(/\.pdf$/i, "");
-  // Drawing: the full number if the name has it, else the last run of 4+ digits ("34260")
-  let hits = waiting.filter((w) => tokenIn(base, w.drawingNo));
-  if (!hits.length) hits = waiting.filter((w) => { const sh = drawingShort(w.drawingNo); return sh && tokenIn(base, sh); });
-  const drawings = [...new Set(hits.map((w) => w.drawingNo))];
-  if (!drawings.length) return { ok: false, reason: "No drawing waiting for comments on this project matches the name. Check the drawing number, and that the drawing has been issued." };
-  if (drawings.length > 1) return { ok: false, reason: `The name matches more than one drawing waiting for comments (${drawings.join(", ")}). Save one PDF per drawing.` };
-  const drawingNo = drawings[0];
-  // Revision: the name's, if it has one, else the latest one out for comment
   const tokens = base.toUpperCase().split(/[\s_()\[\],+]+|(?<=[A-Z0-9])-(?=[PC]\d)/).filter(Boolean);
   const revs = [...new Set(tokens.filter((t) => INBOX_REV_RE.test(t)))];
-  // A stage in the name narrows it; otherwise the latest stage, then the latest revision
-  const named = [...new Set(tokens.map((t) => normalizeStage(t)).filter((t) => COMMENT_STAGES.includes(t)))];
-  const forDrawing = hits.filter((w) => w.drawingNo === drawingNo && (named.length !== 1 || w.stage === named[0]))
-    .sort((a, b) => VALID_STAGES.indexOf(b.stage) - VALID_STAGES.indexOf(a.stage) || String(b.revision).localeCompare(String(a.revision), "en", { numeric: true }));
-  if (!forDrawing.length) return { ok: false, reason: `${drawingNo} has nothing out for comment at ${named[0]}.` };
-  let sub = forDrawing[0];
   if (revs.length > 1) return { ok: false, reason: `The name has more than one revision (${revs.join(", ")}).` };
-  if (revs.length === 1) {
-    sub = forDrawing.find((w) => String(w.revision || "").toUpperCase() === revs[0]);
-    if (!sub) return { ok: false, reason: `${drawingNo} ${revs[0]} isn't out for comment (waiting: ${forDrawing.map((w) => `${w.stage} ${w.revision}`).join(", ")}).` };
+  const named = [...new Set(tokens.map((t) => normalizeStage(t)).filter((t) => COMMENT_STAGES.includes(t)))];
+  const newest = (a, b) => VALID_STAGES.indexOf(b.stage) - VALID_STAGES.indexOf(a.stage) || revRank(b.revision) - revRank(a.revision);
+
+  // Out for comment now: the drawing must match one waiting submission
+  let sub = null, isPast = false, drawingNo = null;
+  const hits = matchDrawing(base, waiting);
+  const drawings = [...new Set(hits.map((w) => w.drawingNo))];
+  if (drawings.length > 1) return { ok: false, reason: `The name matches more than one drawing waiting for comments (${drawings.join(", ")}). Save one PDF per drawing.` };
+  if (drawings.length === 1) {
+    drawingNo = drawings[0];
+    const forDrawing = hits.filter((w) => w.drawingNo === drawingNo && (named.length !== 1 || w.stage === named[0])).sort(newest);
+    sub = revs.length ? forDrawing.find((w) => String(w.revision || "").toUpperCase() === revs[0]) : forDrawing[0];
+  }
+  // Otherwise an earlier round: past comments, filed for the record. The revision must be named.
+  if (!sub) {
+    const pHits = matchDrawing(base, past);
+    const pDrawings = [...new Set(pHits.map((w) => w.drawingNo))];
+    if (pDrawings.length > 1) return { ok: false, reason: `The name matches more than one drawing (${pDrawings.join(", ")}). Save one PDF per drawing.` };
+    if (!drawingNo && !pDrawings.length) return { ok: false, reason: "No drawing on this project matches the name. Check the drawing number." };
+    drawingNo = drawingNo || pDrawings[0];
+    if (!revs.length) {
+      const out = waiting.filter((w) => w.drawingNo === drawingNo).map((w) => `${w.stage} ${w.revision}`);
+      return { ok: false, reason: out.length
+        ? `${drawingNo} has nothing out for comment at ${named[0]}.`
+        : `${drawingNo} isn't out for comment, so these look like past comments. Add the revision (e.g. P02) to the name so they can be filed against the right round.` };
+    }
+    const pFor = pHits.filter((w) => w.drawingNo === drawingNo && String(w.revision || "").toUpperCase() === revs[0] && (named.length !== 1 || w.stage === named[0])).sort(newest);
+    if (!pFor.length) {
+      const out = waiting.filter((w) => w.drawingNo === drawingNo).map((w) => `${w.stage} ${w.revision}`);
+      return { ok: false, reason: `${drawingNo} ${revs[0]} isn't out for comment${out.length ? ` (waiting: ${out.join(", ")})` : ""} and there's no record of it being issued. Check the revision${named.length ? "" : ", or add the stage (S4/S5)"}.` };
+    }
+    const stages = [...new Set(pFor.map((w) => w.stage))];
+    if (stages.length > 1) return { ok: false, reason: `${drawingNo} ${revs[0]} went out at ${stages.join(" and ")}. Add the stage to the name.` };
+    sub = pFor[0]; isPast = true;
   }
   // Commenter: one of the usual commenters by any of their spellings; else a name already used on
   // the project; else the one word left that isn't the drawing number, revision, a date or a
   // common word
   const usual = COMMENTERS.filter((c) => c.seen.some((sp) => tokenIn(base, sp))).map((c) => c.name);
   if (usual.length > 1) return { ok: false, reason: `The name mentions more than one commenter (${usual.join(", ")}). Save one PDF per commenter.` };
-  const dwgBits = new Set(waiting.flatMap((w) => String(w.drawingNo).toUpperCase().split(/[-.]/)));
+  const dwgBits = new Set([...waiting, ...past].flatMap((w) => String(w.drawingNo).toUpperCase().split(/[-.]/)));
   const words = base.split(/[\s_()\[\],+]+/).flatMap((t) => (tokenIn(t, drawingNo) ? [] : t.split("-"))).filter(Boolean)
     .filter((t) => { const u = t.toUpperCase(); return !INBOX_NOISE.has(u) && !dwgBits.has(u) && !INBOX_REV_RE.test(u) && !/^\d+$/.test(u)
       && !/^\d{1,2}[.]\d{1,2}[.]\d{2,4}$/.test(u) && !VALID_STAGES.includes(normalizeStage(u)) && !/^V\d+$/.test(u) && /[A-Z]/.test(u); });
   const knownHit = known.find((k) => words.some((w) => w.toUpperCase() === k.toUpperCase()));
   const commenter = usual[0] || knownHit || (words.length === 1 && /^[A-Za-z0-9&]{2,10}$/.test(words[0]) ? words[0].toUpperCase() : null);
   if (!commenter) return { ok: false, reason: words.length ? `Couldn't tell who commented from: ${words.join(", ")}. Put their short name (e.g. F&P) in the file name.` : "Couldn't find who commented in the name. Put their short name (e.g. F&P) in the file name." };
-  const stageTag = sub.stage;
-  return { ok: true, sub, name: `${date}_${commenter}_${sub.itemNo}_${stageTag}_${sub.revision}_${drawingNo}.pdf` };
+  return { ok: true, sub, past: isPast, name: `${date}_${commenter}_${sub.itemNo}_${sub.stage}_${sub.revision}_${drawingNo}.pdf` };
 }
 
 async function dropboxList(path) {
@@ -1252,6 +1275,31 @@ async function dropboxWriteText(path, text) {
 }
 const yymmdd = (iso) => { const d = new Date(iso || Date.now()); return d.toISOString().slice(2, 10).replace(/-/g, ""); };
 
+// A drawing named in the file that has no submission records (its comments predate Drawing
+// Flow): the MDS gives the item; the name must give the revision, and the stage unless the
+// revision says it (C01… is A4.5).
+async function pastFromMds(notion, filename) {
+  const base = filename.replace(/\.pdf$/i, "").toUpperCase();
+  const tokens = base.split(/[\s_()\[\],+]+/).filter(Boolean);
+  const numbers = [...new Set(tokens.filter((t) => /^[A-Z0-9]{2,}(-[A-Z0-9]{1,8}){3,}$/.test(t)))];
+  if (numbers.length !== 1) return {};
+  const rev = tokens.find((t) => INBOX_REV_RE.test(t));
+  const pages = await queryAll(notion, DRAWINGS_DB, { property: "Drawing Number", title: { equals: numbers[0] } });
+  const page = pages[0];
+  if (!page) return {};
+  if (!rev) return { reason: `${numbers[0]} isn't out for comment, so these look like past comments. Add the revision (e.g. P02) to the name so they can be filed against the right round.` };
+  const stageNamed = tokens.map((t) => normalizeStage(t)).find((t) => COMMENT_STAGES.includes(t));
+  const stage = stageNamed || (/^C/.test(rev) ? "A4.5" : null);
+  if (!stage) return { reason: `${numbers[0]} ${rev} has no record of which stage it went out at. Add the stage (S4 or S5) to the name.` };
+  const itemId = (getProp(page, "Item", "relation") || [])[0];
+  if (!itemId) return { reason: `${numbers[0]} isn't linked to an item on the MDS, so it can't be filed.` };
+  const itemPage = await notion.pages.retrieve({ page_id: itemId });
+  const item = (Object.values(itemPage.properties || {}).find((p) => p.type === "title")?.title || []).map((t) => t.plain_text || t.text?.content || "").join("");
+  const m = String(item).match(/suffix\s*(\d{1,4}(?:_\d{1,2})?)/i);
+  if (!m) return { reason: `${numbers[0]}'s item ("${item}") has no Suffix number.` };
+  return { entry: { itemNo: m[1], drawingNo: numbers[0], stage, revision: rev } };
+}
+
 async function sortCommentInbox(notion) {
   const projects = await dropboxList(`${DROPBOX_ROOT}/Drawing Submissions`);
   if (projects === null) return { skipped: true, reason: "Dropbox isn't set up for Drawing Flow" };
@@ -1262,28 +1310,41 @@ async function sortCommentInbox(notion) {
     return files.length ? { projectNo: p.name, folder: `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`, inbox, files } : null;
   }))).filter(Boolean);
   if (!inboxes.length) return summary;
-  const issued = await queryAll(notion, SUBMISSIONS_DB, { property: "Status", select: { equals: "Issued" } });
   for (const box of inboxes) {
-    const waiting = issued.map((pg) => {
+    // The project's submissions: those out for comment now, and earlier rounds (graded or
+    // complete) so past comments can be filed against them
+    const subs = await queryAll(notion, SUBMISSIONS_DB, { and: [
+      { property: "Submission", title: { starts_with: `${box.projectNo}-` } },
+      { or: ["Issued", "Graded", "Complete"].map((st) => ({ property: "Status", select: { equals: st } })) },
+    ] });
+    const rows = subs.map((pg) => {
       const stage = getProp(pg, "Stage", "select");
       const { taskCode, drawingNo } = parseSubmissionTitle(getProp(pg, "Submission", "title"), stage);
       const m = String(taskCode || "").match(/^(.*)-(\d{1,4}(?:_\d{1,2})?)$/);
-      return { id: pg.id, projectNo: m ? m[1] : null, itemNo: m ? m[2] : null, drawingNo, stage,
-               revision: getProp(pg, "Revision", "select"), round: getProp(pg, "QA Round", "number") };
-    }).filter((w) => w.projectNo && w.projectNo.toLowerCase() === box.projectNo.toLowerCase() && w.drawingNo && w.revision
-      && COMMENT_STAGES.includes(w.stage) && !(getProp(issued.find((pg) => pg.id === w.id), "No Client Approval", "checkbox")));
+      return { id: pg.id, status: getProp(pg, "Status", "select"), itemNo: m ? m[2] : null, drawingNo, stage,
+               revision: getProp(pg, "Revision", "select"), noClient: !!getProp(pg, "No Client Approval", "checkbox") };
+    }).filter((w) => w.itemNo && w.drawingNo && w.revision && COMMENT_STAGES.includes(w.stage) && !w.noClient);
+    const waiting = rows.filter((w) => w.status === "Issued");
+    const past    = rows.filter((w) => w.status !== "Issued");
     // Commenters already used on this project, so "f&p" in a name becomes "F&P"
     const named = [...(await dropboxList(box.folder)), ...(await dropboxList(`${box.folder}/${FOLDER.REVIEWED}`))];
     const known = [...new Set(named.map((e) => parseClientCommentName(e.name.replace(/^R_/i, "").replace(/\.pdf$/i, ""))).filter((x) => x.ok).map((x) => x.commenter))];
     const taken = new Set(named.map((e) => e.name.toLowerCase()));
     for (const f of box.files) {
-      let r = placeInboxFile(f.name, { waiting, known, date: yymmdd(f.server_modified) });
-      if (r.ok && taken.has(r.name.toLowerCase())) r = { ok: false, reason: `05_Client Comments already has ${r.name}. If these are new comments, rename one of them.` };
+      const date = yymmdd(f.server_modified);
+      let r = placeInboxFile(f.name, { waiting, past, known, date });
+      // Comments from before Drawing Flow kept submissions: the drawing is only on the MDS
+      if (!r.ok && /^No drawing on this project/.test(r.reason)) {
+        const fromMds = await pastFromMds(notion, f.name);
+        if (fromMds.entry) r = placeInboxFile(f.name, { waiting, past: [...past, fromMds.entry], known, date });
+        else if (fromMds.reason) r = { ok: false, reason: fromMds.reason };
+      }
+      if (r.ok && (taken.has(r.name.toLowerCase()) || taken.has(("R_" + r.name).toLowerCase()))) r = { ok: false, reason: `05_Client Comments already has ${r.name}. If these are new comments, rename one of them.` };
       try {
         if (r.ok) {
           await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.folder}/${r.name}`, autorename: false });
           taken.add(r.name.toLowerCase());
-          summary.sorted.push({ from: f.name, to: r.name });
+          summary.sorted.push({ from: f.name, to: r.name, ...(r.past ? { past: true } : {}) });
         } else {
           await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.inbox}/${FOLDER.INBOX_CHECK}/${f.name}`, autorename: true });
           await dropboxWriteText(`${box.inbox}/${FOLDER.INBOX_CHECK}/${f.name.replace(/\.pdf$/i, "")} - why.txt`, `${f.name}\n\n${r.reason}\n\nFix the name and save it back into 00_Inbox.\n`);
@@ -3036,7 +3097,8 @@ module.exports = function mountDrawingFlow(app, notion) {
         const graded = (await queryAll(notion, SUBMISSIONS_DB, {
           and: [
             { property: "Drawing",  relation: { contains: drawing.id } },
-            { property: "Status",   select:   { equals: "Graded"     } },
+            // Graded, or Complete: past comments for an earlier round are filed the same way
+            { or: [{ property: "Status", select: { equals: "Graded" } }, { property: "Status", select: { equals: "Complete" } }] },
             { property: "Stage",    select:   { equals: stage        } },
             { property: "Revision", select:   { equals: revision     } },
           ],
@@ -3070,11 +3132,17 @@ module.exports = function mountDrawingFlow(app, notion) {
           });
           const lateGrade = getProp(graded, "Client Grade", "select") || "NA";
           const notified  = getProp(graded, "DT Notified", "checkbox") ?? false;
-          const message   = `Client comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} arrived after it was graded ${lateGrade} — ` +
-            `attached to that submission and filed in Reviewed. ` +
-            (notified ? "The grade email has already gone, so send the DT this PDF."
-                      : "They'll be linked in the grade email when you send it.");
-          await addNotification({ type: "warning", filename: name, message });
+          // Past comments: the drawing has moved on to a later revision (or the round is
+          // complete), so this is filing for the record, not something for the DT to act on
+          const currentRev = getProp(drawing, "Rev", "select");
+          const pastRound  = getProp(graded, "Status", "select") === "Complete" || (currentRev && revRank(revision) < revRank(currentRev));
+          const message   = pastRound
+            ? `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged and filed in Reviewed${currentRev ? ` (the drawing is now at ${currentRev})` : ""}.`
+            : `Client comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} arrived after it was graded ${lateGrade} — ` +
+              `attached to that submission and filed in Reviewed. ` +
+              (notified ? "The grade email has already gone, so send the DT this PDF."
+                        : "They'll be linked in the grade email when you send it.");
+          await addNotification({ type: pastRound ? "success" : "warning", filename: name, message });
           console.log(`[cr-ingest] late comments ${name} → graded ${drawingNo} ${stage} ${revision}`);
           return res.json({ ok: true, matched: true, late: true, drawingId: drawing.id, submissionId: graded.id,
                             stage, clientAcronym, drawingNo, itemNo, revision, dtNotified: notified, moved: move.to });
@@ -3130,6 +3198,16 @@ module.exports = function mountDrawingFlow(app, notion) {
         }
       } else {
         console.warn(`[cr-ingest] no Issued submission found for ${drawingNo} ${stage} — ${stage} Comments written but Ball In Court not updated`);
+        // Past comments for a round with no submission record (before Drawing Flow): logged on
+        // the MDS above; file the PDF in Reviewed so 05_Client Comments only holds live ones
+        const currentRev = getProp(drawing, "Rev", "select");
+        if (revision && currentRev && revRank(revision) < revRank(currentRev)) {
+          const move = computeReviewedMove(pathStr);
+          if (move) await fireWebhook(process.env.MAKE_ACTIONS_WEBHOOK, { action: "move-files", reason: "past-comments", moves: [move] });
+          await addNotification({ type: "success", filename: name,
+            message: `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged on the MDS and filed in Reviewed (the drawing is now at ${currentRev}).` });
+          return res.json({ ok: true, matched: true, past: true, drawingId: drawing.id, stage, clientAcronym, drawingNo, itemNo, revision, moved: move?.to || null });
+        }
       }
 
       console.log(`[cr-ingest] ${name} → ${drawingNo} ${stage} (${clientAcronym})`);
