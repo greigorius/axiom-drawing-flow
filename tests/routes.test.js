@@ -392,6 +392,18 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.strictEqual(hook("move-files").reason, "past-comments"); assert.match(hook("move-files").moves[0].to, /\/Reviewed\/R_260604_F&P/);
   assert.strictEqual(feed[0].type, "success"); assert.match(feed[0].message, /Past comments \(F&P\).*now at P03/);
   ok("cr-ingest: past comments with no submission record → logged and filed in Reviewed");
+  // With Dropbox set up, Drawing Flow moves it itself (Make moving many at once hit 429s)
+  {
+    const PAST = `${R}/24-367/05_Client Comments/260605_F&P_003_S4_P01_${DWG}.pdf`;
+    Object.assign(env, { DROPBOX_APP_KEY: "k", DROPBOX_APP_SECRET: "s", DROPBOX_REFRESH_TOKEN: "r" });
+    dbx.files = { [PAST]: 1 }; webhooks.length = 0; submissions = [];
+    r = await call("POST /api/df/cr-ingest", { body: { filePath: PAST } });
+    assert.strictEqual(r.json.past, true, JSON.stringify(r.json));
+    assert.ok(dbx.files[`${R}/24-367/05_Client Comments/Reviewed/R_260605_F&P_003_S4_P01_${DWG}.pdf`], JSON.stringify(Object.keys(dbx.files)));
+    assert.ok(!webhooks.some((w) => w.body.action === "move-files"), "no Make call");
+    delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; dbx.files = {};
+  }
+  ok("cr-ingest: past comments are moved to Reviewed by Drawing Flow itself when Dropbox is set up");
   // …and a graded earlier round: filed against it, for the record, not "send the DT this PDF"
   submissions = [{ ...gradedSub(true), properties: { ...gradedSub(true).properties, "Stage": sel("S4"), "Revision": sel("P01") } }];
   delete pages.dwg1.properties["S4 Comments"]; feed.length = 0;
@@ -706,7 +718,7 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
     { type: "text", text: { content: ", " }, plain_text: ", " },
     { type: "text", text: { content: `${OLD} (p.1,2)` }, plain_text: `${OLD} (p.1,2)` }] } });
   extraDwgs = [{ id: "dwg2", properties: { "Drawing Number": title(DWG2) } }];
-  dbx.files = { [`${CC}/Reviewed/${OLD}`]: 1 }; dbx.content = { [`${IN}/F&P merged comments S5.pdf`]: new Uint8Array(fs.readFileSync(__dirname + "/fixtures/merged-comments.pdf")) };
+  dbx.files = { [`${CC}/Reviewed/${OLD}`]: 1 }; dbx.content = { [`${IN}/261216_F&P merged comments S5.pdf`]: new Uint8Array(fs.readFileSync(__dirname + "/fixtures/merged-comments.pdf")) };
   updates.length = 0;
   r = await call("POST /api/df/sort-comment-inbox");
   assert.strictEqual(r.json.undone[0].file, OLD, JSON.stringify(r.json));
@@ -714,7 +726,7 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   const cleaned = updates.find((u) => u.page_id === "dwg1" && u.properties["S5 Comments"]).properties["S5 Comments"].rich_text;
   assert.deepEqual(cleaned.map((t) => [t.text.content, t.text.link && t.text.link.url]), [["earlier.pdf", "https://dl/earlier"]], "only the combined entry goes; links kept");
   assert.deepEqual(r.json.split[0].parts.map((p) => p.drawingNo), [DWG, DWG2], "and it's split in the same run");
-  assert.ok(dbx.files[`${IN}/Split/F&P merged comments S5.pdf`]);
+  assert.ok(dbx.files[`${IN}/Split/261216_F&P merged comments S5.pdf`]);
   extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedQ;
   ok("comment inbox: a merged PDF logged whole by the earlier version is taken off the MDS and split");
   delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; delete env.MAKE_ISSUE_FILES_WEBHOOK;

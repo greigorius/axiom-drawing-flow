@@ -1418,7 +1418,7 @@ async function undoCombined(notion, folder, inbox) {
         return prev && next && (prev.plain_text ?? prev.text?.content ?? "").trim() !== "," && (next.plain_text ?? next.text?.content ?? "").trim() !== ","; });
       await notion.pages.update({ page_id: pg.id, properties: { [prop]: { rich_text: clean.map((r) => ({ type: "text", text: { content: r.plain_text ?? r.text?.content ?? "", link: r.href ? { url: r.href } : r.text?.link || null } })) } } });
     }
-    const back = `${m[2]} merged comments ${stage}.pdf`;
+    const back = `${m[1]}_${m[2]} merged comments ${stage}.pdf`;   // keeps the date, so the parts carry it
     await dropboxCall("files/move_v2", { from_path: e.path_display, to_path: `${inbox}/${back}`, autorename: true });
     undone.push({ file: e.name, drawings: rows.length, back });
   }
@@ -1580,6 +1580,19 @@ async function moveIssuedFiles({ fromFolder, toFolder, drawingNo }) {
   (res.entries || []).forEach((e, i) => (e[".tag"] === "success" ? moved : failed).push(e[".tag"] === "success"
     ? moves[i].to_path : `${files[i].name}: ${JSON.stringify(e.failure || {}).slice(0, 120)}`));
   return { moved, failed };
+}
+// Move a comment PDF to Reviewed: Dropbox directly (one call, retried on 429), Make's move-files
+// as the fallback when Dropbox isn't set up here or refuses. Several at once through Make hit 429s.
+async function moveToReviewed(move, reason, extra = {}) {
+  try {
+    const r = await dropboxCall("files/move_v2", { from_path: move.from, to_path: move.to, autorename: false });
+    if (!r.skipped) return "dropbox";
+  } catch (e) {
+    if (/to\/conflict/.test(e.body || "")) return "already";   // already filed
+    console.warn(`[reviewed] Dropbox move failed, asking Make: ${e.message}`);
+  }
+  await fireWebhook(process.env.MAKE_ACTIONS_WEBHOOK, { action: "move-files", reason, ...extra, moves: [move] });
+  return "make";
 }
 // Replace any earlier revision's copy, then copy. Returns false when Dropbox isn't set up.
 async function saveClientCopy(copy) {
@@ -3321,9 +3334,7 @@ module.exports = function mountDrawingFlow(app, notion) {
           await notion.pages.update({ page_id: graded.id, properties: {
             "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) },
           }});
-          await fireWebhook(process.env.MAKE_ACTIONS_WEBHOOK, {
-            action: "move-files", reason: "late-comments", submissionId: graded.id, moves: [move],
-          });
+          await moveToReviewed(move, "late-comments", { submissionId: graded.id });
           const lateGrade = getProp(graded, "Client Grade", "select") || "NA";
           const notified  = getProp(graded, "DT Notified", "checkbox") ?? false;
           // Past comments: the drawing has moved on to a later revision (or the round is
@@ -3397,7 +3408,7 @@ module.exports = function mountDrawingFlow(app, notion) {
         const currentRev = getProp(drawing, "Rev", "select");
         if (revision && currentRev && revRank(revision) < revRank(currentRev)) {
           const move = computeReviewedMove(pathStr);
-          if (move) await fireWebhook(process.env.MAKE_ACTIONS_WEBHOOK, { action: "move-files", reason: "past-comments", moves: [move] });
+          if (move) await moveToReviewed(move, "past-comments");
           await addNotification({ type: "success", filename: name,
             message: `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged on the MDS and filed in Reviewed (the drawing is now at ${currentRev}).` });
           return res.json({ ok: true, matched: true, past: true, drawingId: drawing.id, stage, clientAcronym, drawingNo, itemNo, revision, moved: move?.to || null });
