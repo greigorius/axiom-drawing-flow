@@ -571,7 +571,8 @@ cockpit's Scan Comments) Drawing Flow sorts every project's inbox:
   approval). A name matching two drawings goes to Check.
 - **Revision / stage**: from the name if there (`P03`, `S5`); otherwise the latest one out for
   comment for that drawing.
-- **Commenter**: a short name already used in that project's comment files (`F&P`, `LOR`), or
+- **Commenter**: the usual commenters by any of their spellings — `F&P` (FOS, Foster & Partners),
+  `AXS` (Axis), `LOR` (Laing O'Rourke), `WSP` — set in `COMMENTERS` in drawing-flow.js; else a short name already used in that project's comment files (`F&P`, `LOR`), or
   else the one word left once the drawing number, revision, dates and words like "comments" are
   taken out. If that isn't clear, Check.
 - **Date**: the day the file was saved.

@@ -1180,6 +1180,14 @@ const INBOX_REV_RE = /^[PC]\d{2,3}[A-Z]?$/;              // P01, C02, P03A (not 
 const INBOX_NOISE  = new Set(["COMMENT", "COMMENTS", "COMMENTED", "MARKUP", "MARKUPS", "MARKED", "UP", "REV", "REVISION",
   "DRAWING", "DRAWINGS", "DWG", "REVIEW", "REVIEWED", "RESPONSE", "STATUS", "SHEET", "FINAL", "COPY", "PDF", "AND", "THE",
   "ON", "FOR", "BY", "TO", "OF", "FROM", "RE", "FW", "FWD", "ISSUE", "ISSUED", "RETURN", "RETURNED", "CLIENT", "CONSULTANT"]);
+// The usual commenters and how they appear in comment file names (Dec 2026). Any of the spellings
+// on the right, in a file name, gives the short name on the left.
+const COMMENTERS = [
+  { name: "F&P", seen: ["F&P", "FOS", "F+P", "FOSTER", "FOSTERS", "FOSTER & PARTNERS", "FOSTER AND PARTNERS", "FOSTER + PARTNERS", "FOSTER+PARTNERS"] },  // Foster & Partners
+  { name: "AXS", seen: ["AXS", "AXIS"] },                                                                                     // Axis
+  { name: "LOR", seen: ["LOR", "LAING", "LAING O ROURKE", "LAING O'ROURKE", "LAINGOROURKE"] },               // Laing O'Rourke
+  { name: "WSP", seen: ["WSP"] },
+];
 const tokenIn = (text, tok) => new RegExp(`(^|[^A-Z0-9])${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Z0-9]|$)`, "i").test(text);
 const drawingShort = (dwg) => { const m = String(dwg).match(/(\d{4,})(?!.*\d)/); return m ? m[1] : null; };
 
@@ -1209,14 +1217,17 @@ function placeInboxFile(filename, { waiting, known = [], date }) {
     sub = forDrawing.find((w) => String(w.revision || "").toUpperCase() === revs[0]);
     if (!sub) return { ok: false, reason: `${drawingNo} ${revs[0]} isn't out for comment (waiting: ${forDrawing.map((w) => `${w.stage} ${w.revision}`).join(", ")}).` };
   }
-  // Commenter: a name already used on the project, else the one word left that isn't the
-  // drawing number, revision, a date or a common word
+  // Commenter: one of the usual commenters by any of their spellings; else a name already used on
+  // the project; else the one word left that isn't the drawing number, revision, a date or a
+  // common word
+  const usual = COMMENTERS.filter((c) => c.seen.some((sp) => tokenIn(base, sp))).map((c) => c.name);
+  if (usual.length > 1) return { ok: false, reason: `The name mentions more than one commenter (${usual.join(", ")}). Save one PDF per commenter.` };
   const dwgBits = new Set(waiting.flatMap((w) => String(w.drawingNo).toUpperCase().split(/[-.]/)));
   const words = base.split(/[\s_()\[\],+]+/).flatMap((t) => (tokenIn(t, drawingNo) ? [] : t.split("-"))).filter(Boolean)
     .filter((t) => { const u = t.toUpperCase(); return !INBOX_NOISE.has(u) && !dwgBits.has(u) && !INBOX_REV_RE.test(u) && !/^\d+$/.test(u)
       && !/^\d{1,2}[.]\d{1,2}[.]\d{2,4}$/.test(u) && !VALID_STAGES.includes(normalizeStage(u)) && !/^V\d+$/.test(u) && /[A-Z]/.test(u); });
   const knownHit = known.find((k) => words.some((w) => w.toUpperCase() === k.toUpperCase()));
-  const commenter = knownHit || (words.length === 1 && /^[A-Za-z0-9&]{2,10}$/.test(words[0]) ? words[0].toUpperCase() : null);
+  const commenter = usual[0] || knownHit || (words.length === 1 && /^[A-Za-z0-9&]{2,10}$/.test(words[0]) ? words[0].toUpperCase() : null);
   if (!commenter) return { ok: false, reason: words.length ? `Couldn't tell who commented from: ${words.join(", ")}. Put their short name (e.g. F&P) in the file name.` : "Couldn't find who commented in the name. Put their short name (e.g. F&P) in the file name." };
   const stageTag = sub.stage;
   return { ok: true, sub, name: `${date}_${commenter}_${sub.itemNo}_${stageTag}_${sub.revision}_${drawingNo}.pdf` };

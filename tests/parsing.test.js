@@ -228,6 +228,14 @@ ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`$
     assert.strictEqual(place(`f&p_34261.pdf`).name, `261215_F&P_024_S5_P03_${D2}.pdf`));
   ok("inbox: a stage in the name picks that round", () =>
     assert.strictEqual(place(`S4 F&P ${D1}.pdf`).name, `261215_F&P_024_S4_P02_${D1}.pdf`));
+  ok("inbox: the usual commenters by any spelling", () => {
+    const n = (f) => place(f, []).name;
+    assert.strictEqual(n(`FOS ${D1}.pdf`), `261215_F&P_024_S5_P03_${D1}.pdf`);
+    assert.strictEqual(n(`Foster & Partners comments 34260.pdf`), `261215_F&P_024_S5_P03_${D1}.pdf`);
+    assert.strictEqual(n(`34260 Axis markup.pdf`), `261215_AXS_024_S5_P03_${D1}.pdf`);
+    assert.strictEqual(n(`Laing O Rourke - 34260 - P03.pdf`), `261215_LOR_024_S5_P03_${D1}.pdf`);
+    assert.strictEqual(n(`wsp_34261.pdf`), `261215_WSP_024_S5_P03_${D2}.pdf`); });
+  ok("inbox: two usual commenters in one name → Check", () => assert.match(place(`FOS WSP ${D1}.pdf`).reason, /more than one commenter/));
   ok("inbox: two drawings in one name → Check", () => assert.match(place("F&P 34260 and 34261.pdf").reason, /more than one drawing/));
   ok("inbox: a rev that isn't out → Check", () => assert.match(place(`F&P ${D1} P01.pdf`).reason, /isn't out for comment/));
   ok("inbox: unknown drawing → Check", () => assert.match(place("F&P 99999.pdf").reason, /No drawing waiting/));
