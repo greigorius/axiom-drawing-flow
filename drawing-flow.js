@@ -1204,8 +1204,19 @@ function matchDrawing(base, list, allowShort = true) {
   if (!hits.length && allowShort) hits = list.filter((w) => { const sh = drawingShort(w.drawingNo); return sh && tokenIn(base, sh); });
   return hits;
 }
+// A drawing-number range in a name, e.g. …-34070-71 (34070 and 34071). Not a sheet suffix like
+// …-34070-01, where the number after the dash is lower.
+function rangeIn(base) {
+  for (const t of String(base).toUpperCase().match(/[A-Z0-9]{2,}(?:-[A-Z0-9]{1,8}){3,}/g) || []) {
+    const m = t.match(/-(\d{3,})-(\d{1,3})$/);
+    if (m && m[2].length < m[1].length && Number(m[1].slice(-m[2].length)) < Number(m[2])) return t;
+  }
+  return null;
+}
 function placeInboxFile(filename, { waiting, past = [], known = [], date }) {
   const base = filename.replace(/\.pdf$/i, "");
+  const range = rangeIn(base);
+  if (range) return { ok: false, reason: `The name covers more than one drawing (${range}). Save one PDF per drawing.` };
   const tokens = base.toUpperCase().split(/[\s_()\[\],+]+|(?<=[A-Z0-9])-(?=[PC]\d)/).filter(Boolean);
   const revs = [...new Set(tokens.filter((t) => INBOX_REV_RE.test(t)))];
   if (revs.length > 1) return { ok: false, reason: `The name has more than one revision (${revs.join(", ")}).` };
@@ -1388,12 +1399,46 @@ async function splitPdf(bytes, groups) {
   return out;
 }
 
+// Undo for merged PDFs that an earlier version (16 Dec 2026) logged whole against each drawing as
+// R_{date}_{Commenter}_COMBINED_{Stage}_{n}-drawings.pdf in Reviewed: take its entries off the MDS
+// and move it back into 00_Inbox, where it is now split one PDF per drawing.
+const COMBINED_RE = /^R_(\d{6})_(.+?)_COMBINED_(S3|S4|S5|A4\.5)_\d+-drawings\.pdf$/i;
+async function undoCombined(notion, folder, inbox) {
+  const undone = [];
+  for (const e of await dropboxList(`${folder}/${FOLDER.REVIEWED}`)) {
+    const m = e[".tag"] === "file" && e.name.match(COMBINED_RE);
+    if (!m) continue;
+    const stage = normalizeStage(m[3]), prop = `${stage} Comments`;
+    const rows = await queryAll(notion, DRAWINGS_DB, { property: prop, rich_text: { contains: e.name } });
+    for (const pg of rows) {
+      const rt = pg.properties?.[prop]?.rich_text ?? [];
+      const kept = rt.filter((r) => !(r.plain_text ?? r.text?.content ?? "").includes(e.name));
+      // drop separators left dangling at the ends or doubled up
+      const clean = kept.filter((r, i, a) => { const t = (r.plain_text ?? r.text?.content ?? "").trim(); if (t !== ",") return true; const prev = a[i - 1], next = a[i + 1];
+        return prev && next && (prev.plain_text ?? prev.text?.content ?? "").trim() !== "," && (next.plain_text ?? next.text?.content ?? "").trim() !== ","; });
+      await notion.pages.update({ page_id: pg.id, properties: { [prop]: { rich_text: clean.map((r) => ({ type: "text", text: { content: r.plain_text ?? r.text?.content ?? "", link: r.href ? { url: r.href } : r.text?.link || null } })) } } });
+    }
+    const back = `${m[2]} merged comments ${stage}.pdf`;
+    await dropboxCall("files/move_v2", { from_path: e.path_display, to_path: `${inbox}/${back}`, autorename: true });
+    undone.push({ file: e.name, drawings: rows.length, back });
+  }
+  return undone;
+}
+
 async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
   const projects = await dropboxList(`${DROPBOX_ROOT}/Drawing Submissions`);
   if (projects === null) return { skipped: true, reason: "Dropbox isn't set up for Drawing Flow" };
   const summary = { sorted: [], check: [] };
   const inboxes = (await Promise.all(projects.filter((p) => p[".tag"] === "folder").map(async (p) => {
     const inbox = `${p.path_display}/${FOLDER.CLIENT_COMMENTS}/${FOLDER.INBOX}`;
+    try {
+      const undone = await undoCombined(notion, `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`, inbox);
+      if (undone.length) {
+        (summary.undone ||= []).push(...undone);
+        for (const u of undone) await addNotification({ type: "success", filename: u.file,
+          message: `Comment inbox (${p.name}): ${u.file} was logged whole against ${u.drawings} drawings. Those entries are off the MDS and it's back in 00_Inbox as ${u.back}, to be split one PDF per drawing.` }).catch(() => {});
+      }
+    } catch (err) { console.warn(`[inbox] undoing combined files in ${p.name}:`, err.message); }
     const files = (await dropboxList(inbox)).filter((e) => e[".tag"] === "file" && /\.pdf$/i.test(e.name));
     return files.length ? { projectNo: p.name, folder: `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`, inbox, files } : null;
   }))).filter(Boolean);

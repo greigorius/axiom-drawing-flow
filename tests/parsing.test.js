@@ -258,6 +258,11 @@ ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`$
     }
     // the short number alone still finds the one drawing that has it
     assert.strictEqual(t.placeInboxFile(`FP 34070 S4 P01.pdf`, { waiting: w.slice(0, 1), past: [], known: [], date: "260325" }).ok, true); });
+  ok("inbox: a range of drawings in a name (…-34070-71) isn't taken as the first drawing", () => {
+    const w = [{ drawingNo: "EIT-TMJ-PP-XX-D-I-34070", stage: "S5", revision: "P02", itemNo: "011" }];
+    assert.match(t.placeInboxFile("260325_S5_P02_EIT-TMJ-PP-XX-D-I-34070-71_FP.pdf", { waiting: w, known: [], date: "260325" }).reason, /covers more than one drawing \(EIT-TMJ-PP-XX-D-I-34070-71\)/);
+    // a sheet suffix lower than the number is not a range
+    assert.doesNotMatch(String(t.placeInboxFile("F&P EIT-TMJ-PP-XX-D-I-34070-01 P02.pdf", { waiting: w, known: [], date: "260325" }).reason), /covers more than one drawing/); });
   ok("inbox: names as downloaded from the client system (Dec 2026)", () => {
     const P = "EIT-TMJ-AA-B3-D-I-", w = [
       { itemNo: "200", drawingNo: P + "24210", stage: "S4", revision: "P02" },

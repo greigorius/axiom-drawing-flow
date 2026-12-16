@@ -696,6 +696,27 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.strictEqual(part1.getPageCount(), 2, "pages 1-2 in the first drawing's PDF");
   extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedP;
   ok("comment inbox: a merged PDF is split one PDF per drawing and each part is sorted");
+
+  // A merged PDF logged whole by the earlier version: its entries come off the MDS, and it goes back
+  // into 00_Inbox and is split
+  const OLD = "R_261216_F&P_COMBINED_S5_2-drawings.pdf";
+  const savedQ = { ...pages.dwg1.properties };
+  Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG), "S5 Comments": { rich_text: [
+    { type: "text", text: { content: "earlier.pdf", link: { url: "https://dl/earlier" } }, plain_text: "earlier.pdf", href: "https://dl/earlier" },
+    { type: "text", text: { content: ", " }, plain_text: ", " },
+    { type: "text", text: { content: `${OLD} (p.1,2)` }, plain_text: `${OLD} (p.1,2)` }] } });
+  extraDwgs = [{ id: "dwg2", properties: { "Drawing Number": title(DWG2) } }];
+  dbx.files = { [`${CC}/Reviewed/${OLD}`]: 1 }; dbx.content = { [`${IN}/F&P merged comments S5.pdf`]: new Uint8Array(fs.readFileSync(__dirname + "/fixtures/merged-comments.pdf")) };
+  updates.length = 0;
+  r = await call("POST /api/df/sort-comment-inbox");
+  assert.strictEqual(r.json.undone[0].file, OLD, JSON.stringify(r.json));
+  assert.ok(!dbx.files[`${CC}/Reviewed/${OLD}`], "out of Reviewed");
+  const cleaned = updates.find((u) => u.page_id === "dwg1" && u.properties["S5 Comments"]).properties["S5 Comments"].rich_text;
+  assert.deepEqual(cleaned.map((t) => [t.text.content, t.text.link && t.text.link.url]), [["earlier.pdf", "https://dl/earlier"]], "only the combined entry goes; links kept");
+  assert.deepEqual(r.json.split[0].parts.map((p) => p.drawingNo), [DWG, DWG2], "and it's split in the same run");
+  assert.ok(dbx.files[`${IN}/Split/F&P merged comments S5.pdf`]);
+  extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedQ;
+  ok("comment inbox: a merged PDF logged whole by the earlier version is taken off the MDS and split");
   delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; delete env.MAKE_ISSUE_FILES_WEBHOOK;
 
   // ── No client approval: issued to a supplier, not finished ──────────────
