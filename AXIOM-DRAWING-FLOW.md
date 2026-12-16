@@ -611,3 +611,11 @@ from the cockpit's Scan Comments; the rest wait for the next run.
   saved back into 00_Inbox and sorted in the same run like any other file (renamed into
   05_Client Comments, or to Check with a note). The original goes to `00_Inbox/Split`. A
   notification lists the parts and their pages.
+
+**Time.** A normal Netlify function gets seconds, and reading and splitting a set of drawings can
+take longer. So the sort works to a time budget (6–7 s from the cockpit, 20 s on the schedule):
+it reads at most one or two PDFs a run, makes the parts one at a time, and keeps a split's
+progress between runs (Netlify Blobs store `comment-splits`). Whatever is left is handed to
+`netlify/functions/sort-inbox-background.js`, a Background Function (up to 15 minutes, available on
+Personal plans), which works through the rest and then fires the comment scan. While it runs, the
+quick runs leave merged PDFs to it. The cockpit gets a notification either way.

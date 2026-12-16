@@ -8,7 +8,12 @@ const feed = [];
 // hand back a *snapshot*, as a real store does over the wire — returning the live array
 // would hide exactly the lost-update bug the CAS retry exists to prevent.
 let feedEtag = 0;
-const blobs = { getStore: () => ({
+const splitBlobs = new Map();   // the comment-splits store: split progress kept between runs
+const blobs = { getStore: (name) => name === "comment-splits" ? {
+  get: async (k) => splitBlobs.has(k) ? JSON.parse(splitBlobs.get(k)) : null,
+  setJSON: async (k, v) => { splitBlobs.set(k, JSON.stringify(v)); },
+  delete: async (k) => { splitBlobs.delete(k); },
+} : ({
   get:             async () => feed.slice(),
   getWithMetadata: async () => (feed.length ? { data: feed.slice(), etag: `e${feedEtag}` } : null),
   setJSON:         async (_k, v, opts) => {
@@ -51,8 +56,10 @@ const dropboxFake = (url, opts) => {
   if (ep === "files/move_batch/check_v2") return dbxReply(200, { ".tag": "complete", entries: dbx.calls.filter((c) => c.ep === "files/move_batch_v2").pop().body.entries.map(() => ({ ".tag": "success" })) });
   return dbxReply(200, {});
 };
+const backgroundCalls = [];
 const fetchMock = async (url, opts) => {
   if (/dropboxapi\.com/.test(url)) return dropboxFake(url, opts);
+  if (/sort-inbox-background/.test(url)) { backgroundCalls.push(url); return { ok: true, status: 202, text: async () => "" }; }
   webhooks.push({ url, body: JSON.parse(opts.body) }); return { ok: true, status: 200, text: async () => "Accepted" };
 };
 // pdf-lib checks its arguments' types, and arrays made inside the vm context are another realm's:
@@ -715,13 +722,37 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
     extraDwgs = [{ id: "dwg2", properties: { "Drawing Number": title(DWG2) } }];
     dbx.files = { [`${IN}/A batch S5 FOS.pdf`]: 1, [`${IN}/B batch S5 FOS.pdf`]: 1 };
     dbx.content = { [`${IN}/A batch S5 FOS.pdf`]: bytes, [`${IN}/B batch S5 FOS.pdf`]: bytes };
+    env.URL = "https://df.test"; backgroundCalls.length = 0; feed.length = 0;
     r = await call("POST /api/df/sort-comment-inbox");
+    delete env.URL;
     assert.strictEqual(r.json.split.length, 1, JSON.stringify(r.json));
     assert.deepEqual(r.json.waiting, ["B batch S5 FOS.pdf"]);
+    assert.deepEqual(backgroundCalls, ["https://df.test/.netlify/functions/sort-inbox-background"], "the rest goes to the background function");
+    assert.ok(feed.some((n) => /in the background/.test(n.message)), "and the cockpit says so");
     assert.ok(dbx.files[`${IN}/B batch S5 FOS.pdf`] && !dbx.files[`${IN}/Check/B batch S5 FOS.pdf`], "not sent to Check");
     extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedP;
   }
   ok("comment inbox: a merged PDF beyond this run's share waits for the next run instead of going to Check");
+  // A split that an earlier run left half done (Netlify stopped it): this run makes the rest and
+  // doesn't read the PDF again
+  {
+    const M = `${IN}/C batch S5 FOS.pdf`, P1 = `C batch S5 FOS_${DWG}_P02.pdf`, P2 = `C batch S5 FOS_${DWG2}_P02.pdf`;
+    Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG) });
+    extraDwgs = [{ id: "dwg2", properties: { "Drawing Number": title(DWG2) } }];
+    dbx.files = { [M]: 1 }; dbx.content = { [M]: new Uint8Array(fs.readFileSync(__dirname + "/fixtures/merged-comments.pdf")) };
+    splitBlobs.set(encodeURIComponent(M), JSON.stringify({ rev: null, parts: [
+      { number: DWG, idx: [0, 1], name: P1, done: true }, { number: DWG2, idx: [2], name: P2, done: false }] }));
+    dbx.calls.length = 0;
+    r = await call("POST /api/df/sort-comment-inbox");
+    assert.deepEqual(r.json.split[0].parts.map((p) => p.drawingNo), [DWG, DWG2], JSON.stringify(r.json));
+    assert.ok(dbx.files[`${CC}/261215_F&P_003_S5_P02_${DWG2}.pdf`], "the missing part was made and sorted");
+    assert.ok(dbx.files[`${IN}/Split/C batch S5 FOS.pdf`]);
+    assert.strictEqual(splitBlobs.size, 0, "progress cleared");
+    const { PDFDocument } = require("pdf-lib");
+    assert.strictEqual((await PDFDocument.load(dbx.content[`${IN}/${P2}`])).getPageCount(), 1);
+    extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedP;
+  }
+  ok("comment inbox: a split left half done by an earlier run is finished, not started again");
 
   // A merged PDF logged whole by the earlier version: its entries come off the MDS, and it goes back
   // into 00_Inbox and is split

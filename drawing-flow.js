@@ -1387,9 +1387,8 @@ async function onMdsOf(notion, numbers) {
   }
   return out;
 }
-async function splitPdf(bytes, groups) {
+async function splitPdf(src, groups) {
   const { PDFDocument } = require("pdf-lib");
-  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
   const out = [];
   for (const [number, idx] of groups) {
     const doc = await PDFDocument.create();
@@ -1403,11 +1402,11 @@ async function splitPdf(bytes, groups) {
 // R_{date}_{Commenter}_COMBINED_{Stage}_{n}-drawings.pdf in Reviewed: take its entries off the MDS
 // and move it back into 00_Inbox, where it is now split one PDF per drawing.
 const COMBINED_RE = /^R_(\d{6})_(.+?)_COMBINED_(S3|S4|S5|A4\.5)_\d+-drawings\.pdf$/i;
-async function undoCombined(notion, folder, inbox) {
+async function undoCombined(notion, folder, inbox, timeLeft = () => Infinity) {
   const undone = [];
   for (const e of await dropboxList(`${folder}/${FOLDER.REVIEWED}`)) {
     const m = e[".tag"] === "file" && e.name.match(COMBINED_RE);
-    if (!m) continue;
+    if (!m || timeLeft() < 6000) continue;
     const stage = normalizeStage(m[3]), prop = `${stage} Comments`;
     const rows = await queryAll(notion, DRAWINGS_DB, { property: prop, rich_text: { contains: e.name } });
     for (const pg of rows) {
@@ -1425,14 +1424,31 @@ async function undoCombined(notion, folder, inbox) {
   return undone;
 }
 
-async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
+// A split in progress, kept between runs (Netlify Blobs): { rev, parts: [{ number, idx, name, done }] }
+const SPLIT_STORE = "comment-splits";
+const splitKey = (f) => encodeURIComponent(f.id || f.path_display || f.name);
+const splitJob = {
+  async get(key) { try { return await getStore(SPLIT_STORE).get(key, { type: "json" }); } catch { return null; } },
+  async set(key, v) { try { await getStore(SPLIT_STORE).setJSON(key, v); } catch (e) { console.warn("[inbox] could not save split progress:", e.message); } },
+  async del(key) { try { await getStore(SPLIT_STORE).delete(key); } catch {} },
+};
+
+// budgetMs: how long this run may spend before leaving the rest for the next one (Netlify stops a
+// function after 10 s on the button's route, 30 s on the schedule)
+async function sortCommentInbox(notion, { maxMerged = 2, budgetMs = 20000, background = false } = {}) {
+  const started = Date.now(), timeLeft = () => budgetMs - (Date.now() - started);
+  // While the background run works through merged PDFs, quick runs leave those to it
+  const RUNNING = "__background-running";
+  const bgBusy = !background && ((await splitJob.get(RUNNING))?.until || 0) > Date.now();
+  if (background) await splitJob.set(RUNNING, { until: Date.now() + budgetMs + 60000 });
+  if (bgBusy) maxMerged = 0;
   const projects = await dropboxList(`${DROPBOX_ROOT}/Drawing Submissions`);
   if (projects === null) return { skipped: true, reason: "Dropbox isn't set up for Drawing Flow" };
   const summary = { sorted: [], check: [] };
   const inboxes = (await Promise.all(projects.filter((p) => p[".tag"] === "folder").map(async (p) => {
     const inbox = `${p.path_display}/${FOLDER.CLIENT_COMMENTS}/${FOLDER.INBOX}`;
     try {
-      const undone = await undoCombined(notion, `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`, inbox);
+      const undone = await undoCombined(notion, `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`, inbox, timeLeft);
       if (undone.length) {
         (summary.undone ||= []).push(...undone);
         for (const u of undone) await addNotification({ type: "success", filename: u.file,
@@ -1466,6 +1482,7 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
     const queue = [...box.files];
     for (let qi = 0; qi < queue.length; qi++) {
       const f = queue[qi];
+      if (timeLeft() < 1500) { (summary.waiting ||= []).push(...queue.slice(qi).map((e) => e.name)); break; }
       // the comments' date: a YYMMDD at the start of the name, else when the file reached Dropbox
       const named = f.name.match(/^(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?=[_\s-])/);
       const date = named ? named[0] : yymmdd(f.server_modified);
@@ -1477,66 +1494,82 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
         else if (fromMds.reason) r = { ok: false, reason: fromMds.reason };
       }
       // The name doesn't place it: read the drawing numbers off its pages (a merged PDF, or a name
-      // without the drawing number). Reading PDFs takes time, so only a few per run; the rest wait.
-      let bytes = null;
+      // without the drawing number). Netlify gives a run a few seconds, so this is done in steps that
+      // fit: reading (at most `maxMerged` PDFs a run), then making and saving the parts one at a
+      // time, with the progress kept between runs. Whatever doesn't fit waits for the next run.
       const readable = !r.ok && !f.fromSplit && (f.size || 0) <= MERGED_MAX_BYTES;
-      if (readable && maxMerged <= 0) {
-        // its pages need reading, and this run has read its share: it waits in 00_Inbox for the next
-        (summary.waiting ||= []).push(f.name);
-        continue;
-      }
-      if (readable && maxMerged > 0) {
-        maxMerged--;
-        let texts = [];
-        try { bytes = await dropboxDownload(f.path_display); texts = await pdfPagesText(bytes); }
-        catch (err) { console.warn(`[inbox] could not read ${f.name}:`, err.message); }
-        const perPage = texts.map(pageNumbers), printed = [...new Set(perPage.flat())];
-        if (!printed.length) r = { ok: false, reason: `${r.reason} No drawing numbers could be read from the PDF either (it may be a scan).` };
-        else {
-          const groups = assignPages(perPage, await onMdsOf(notion, printed));
-          if (!groups.size) r = { ok: false, reason: `${r.reason} None of the drawing numbers on its pages (${printed.slice(0, 5).join(", ")}${printed.length > 5 ? "…" : ""}) are on the MDS.` };
+      if (readable) {
+        const key = splitKey(f);
+        if (bgBusy) { (summary.waiting ||= []).push(f.name); continue; }
+        let job = await splitJob.get(key);
+        if (job && job.rev !== (f.rev || null)) job = null;   // the file changed since: start again
+        let bytes = null;
+        if (!job) {
+          if (maxMerged <= 0 || timeLeft() < 4000) { (summary.waiting ||= []).push(f.name); continue; }
+          maxMerged--;
+          let texts = [];
+          try { bytes = await dropboxDownload(f.path_display); texts = await pdfPagesText(bytes); }
+          catch (err) { console.warn(`[inbox] could not read ${f.name}:`, err.message); }
+          const perPage = texts.map(pageNumbers), printed = [...new Set(perPage.flat())];
+          const groups = printed.length ? assignPages(perPage, await onMdsOf(notion, printed)) : new Map();
+          if (!printed.length) r = { ok: false, reason: `${r.reason} No drawing numbers could be read from the PDF either (it may be a scan).` };
+          else if (!groups.size) r = { ok: false, reason: `${r.reason} None of the drawing numbers on its pages (${printed.slice(0, 5).join(", ")}${printed.length > 5 ? "…" : ""}) are on the MDS.` };
           else {
-            // Named after the original, with the drawing number (and the revision printed on its
-            // sheets, when the name has none)
-            const stem = f.name.replace(/\.pdf$/i, "").replace(/[A-Z0-9]{2,}(?:-[A-Z0-9]{1,8}){3,}/gi, "").replace(/[_\s]{2,}/g, "_").replace(/^[_\s]+|[_\s]+$/g, "").slice(0, 120) || "Comments",
-              namedRev = /(^|[^A-Z0-9])[PC]\d{2,3}([^A-Z0-9]|$)/i.test(stem);
-            parts = [...groups].map(([number, idx]) => {
+            // Named after the original without its drawing numbers, plus the drawing number (and the
+            // revision printed on its sheets, when the name has none)
+            const stem = f.name.replace(/\.pdf$/i, "").replace(/[A-Z0-9]{2,}(?:-[A-Z0-9]{1,8}){3,}/gi, "").replace(/[_\s]{2,}/g, "_").replace(/^[_\s]+|[_\s]+$/g, "").slice(0, 120) || "Comments";
+            const namedRev = /(^|[^A-Z0-9])[PC]\d{2,3}([^A-Z0-9]|$)/i.test(stem);
+            const inInbox = new Set(queue.map((e) => e.name.toLowerCase()));
+            const parts = [...groups].map(([number, idx]) => {
               const rv = revsIn(idx.map((i) => texts[i]).join("\n"));
-              return { number, idx, name: `${stem}_${number}${namedRev || !rv.length ? "" : "_" + rv[rv.length - 1]}.pdf` };
+              const want = `${stem}_${number}${namedRev || !rv.length ? "" : "_" + rv[rv.length - 1]}.pdf`;
+              let name = want; for (let k = 2; inInbox.has(name.toLowerCase()); k++) name = want.replace(/\.pdf$/i, ` (${k}).pdf`);
+              inInbox.add(name.toLowerCase());
+              return { number, idx, name, done: false };
             });
+            if (parts.length === 1) {
+              // One drawing: place it under the new name; the file itself stays whole
+              const p = parts[0];
+              let r2 = placeInboxFile(p.name, { waiting, past, known, date });
+              if (!r2.ok && (/^No drawing on this project/.test(r2.reason) || /no record of it being issued/.test(r2.reason))) {
+                const fromMds = await pastFromMds(notion, p.name);
+                if (fromMds.entry) r2 = placeInboxFile(p.name, { waiting, past: [...past, fromMds.entry], known, date });
+                else if (fromMds.reason) r2 = { ok: false, reason: fromMds.reason };
+              }
+              r = r2.ok ? r2 : { ok: false, reason: `Its pages show ${p.number}. ${r2.reason}` };
+            } else {
+              job = { rev: f.rev || null, parts };
+              await splitJob.set(key, job);
+            }
           }
         }
-      }
-      if (parts && parts.length === 1) {
-        // One drawing: place it under the new name; the file itself stays whole
-        const p = parts[0];
-        let r2 = placeInboxFile(p.name, { waiting, past, known, date });
-        if (!r2.ok && (/^No drawing on this project/.test(r2.reason) || /no record of it being issued/.test(r2.reason))) {
-          const fromMds = await pastFromMds(notion, p.name);
-          if (fromMds.entry) r2 = placeInboxFile(p.name, { waiting, past: [...past, fromMds.entry], known, date });
-          else if (fromMds.reason) r2 = { ok: false, reason: fromMds.reason };
-        }
-        r = r2.ok ? r2 : { ok: false, reason: `Its pages show ${p.number}. ${r2.reason}` };
-      } else if (parts) {
-        // Several drawings: split it, and sort each part in this run
-        try {
-          const made = await splitPdf(bytes, new Map(parts.map((p) => [p.number, p.idx])));
-          const inInbox = new Set((await dropboxList(box.inbox)).map((e) => e.name.toLowerCase()));
-          for (const m of made) {
-            const part = parts.find((p) => p.number === m.number);
-            let name = part.name;
-            for (let k = 2; inInbox.has(name.toLowerCase()); k++) name = part.name.replace(/\.pdf$/i, ` (${k}).pdf`);
-            inInbox.add(name.toLowerCase());
-            await dropboxUploadBytes(`${box.inbox}/${name}`, m.bytes);
-            queue.push({ name, path_display: `${box.inbox}/${name}`, server_modified: f.server_modified, size: m.bytes.length, fromSplit: true });
+        if (job) {
+          // Several drawings: make and save the parts that fit in this run, each sorted with the rest
+          let src = null;
+          try {
+            for (const p of job.parts) {
+              if (p.done) continue;
+              if (timeLeft() < 2500) break;
+              if (!src) { const { PDFDocument } = require("pdf-lib"); src = await PDFDocument.load(bytes || await dropboxDownload(f.path_display), { ignoreEncryption: true }); }
+              const [made] = await splitPdf(src, new Map([[p.number, p.idx]]));
+              try { await dropboxUploadBytes(`${box.inbox}/${p.name}`, made.bytes); }
+              catch (err) { if (!/\(409\)/.test(err.message)) throw err; }   // saved by an earlier run that stopped short
+              p.done = true;
+              await splitJob.set(key, job);
+              queue.push({ name: p.name, path_display: `${box.inbox}/${p.name}`, server_modified: f.server_modified, size: made.bytes.length, fromSplit: true });
+            }
+            if (job.parts.every((p) => p.done)) {
+              await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.inbox}/${FOLDER.INBOX_SPLIT}/${f.name}`, autorename: true });
+              await splitJob.del(key);
+              (summary.split ||= []).push({ file: f.name, parts: job.parts.map((p) => ({ drawingNo: p.number, pages: p.idx.map((i) => i + 1) })) });
+              try { await addNotification({ type: "success", filename: f.name,
+                message: `Comment inbox (${box.projectNo}): split ${f.name} into ${job.parts.length} PDFs, one per drawing (${job.parts.map((p) => `${p.number} p.${p.idx.map((i) => i + 1).join(",")}`).join("; ")}). The original is in 00_Inbox/Split.` }); } catch {}
+            } else (summary.waiting ||= []).push(`${f.name} (${job.parts.filter((p) => p.done).length} of ${job.parts.length} parts made)`);
+            continue;
+          } catch (err) {
+            await splitJob.del(key);
+            r = { ok: false, reason: `It covers ${job.parts.length} drawings (${job.parts.map((p) => p.number).join(", ")}) but couldn't be split: ${err.message}` };
           }
-          await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.inbox}/${FOLDER.INBOX_SPLIT}/${f.name}`, autorename: true });
-          (summary.split ||= []).push({ file: f.name, parts: made.map((m) => ({ drawingNo: m.number, pages: m.pages })) });
-          try { await addNotification({ type: "success", filename: f.name,
-            message: `Comment inbox (${box.projectNo}): split ${f.name} into ${made.length} PDFs, one per drawing (${made.map((m) => `${m.number} p.${m.pages.join(",")}`).join("; ")}). The original is in 00_Inbox/Split.` }); } catch {}
-          continue;
-        } catch (err) {
-          r = { ok: false, reason: `It covers ${parts.length} drawings (${parts.map((p) => p.number).join(", ")}) but couldn't be split: ${err.message}` };
         }
       }
       if (r.ok && (taken.has(r.name.toLowerCase()) || taken.has(("R_" + r.name).toLowerCase()))) r = { ok: false, reason: `05_Client Comments already has ${r.name}. If these are new comments, rename one of them.` };
@@ -1553,6 +1586,19 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
         }
       } catch (err) { summary.check.push({ file: f.name, reason: err.message }); }
     }
+  }
+  if (background) await splitJob.del(RUNNING);
+  if (summary.waiting?.length && !bgBusy) {
+    // Hand the rest to the background function (up to 15 minutes) rather than wait for the next scan
+    let handed = false;
+    if (!background && process.env.URL) {
+      try { handed = (await fetch(`${process.env.URL}/.netlify/functions/sort-inbox-background`, { method: "POST" })).status === 202; }
+      catch (e) { console.warn("[inbox] could not start the background sort:", e.message); }
+    }
+    summary.background = handed;
+    try { await addNotification({ type: handed ? "success" : "warning", filename: null,
+      message: handed ? `Comment inbox: working through ${summary.waiting.join("; ")} in the background. Give it a minute or two; the parts are sorted and scanned when it's done.`
+                      : `Comment inbox: still working through ${summary.waiting.join("; ")}. It carries on at the next scan: click Scan Comments again, or leave it for the scheduled scan.` }); } catch {}
   }
   return summary;
 }
@@ -3197,7 +3243,7 @@ module.exports = function mountDrawingFlow(app, notion) {
   // POST /api/df/sort-comment-inbox — sort every project's 00_Inbox now (also runs before each
   // scheduled scan). Returns what was renamed and what went to Check.
   app.post("/api/df/sort-comment-inbox", async (req, res) => {
-    try { res.json({ ok: true, ...(await sortCommentInbox(notion, { maxMerged: 1 })) }); }
+    try { res.json({ ok: true, ...(await sortCommentInbox(notion, { maxMerged: 1, budgetMs: 7000 })) }); }
     catch (err) { console.error("[sort-comment-inbox]", err); res.status(500).json({ ok: false, error: err.message }); }
   });
 
@@ -3205,9 +3251,10 @@ module.exports = function mountDrawingFlow(app, notion) {
     const webhookUrl = process.env.MAKE_CR_INGEST_WEBHOOK || process.env.MAKE_ACTIONS_WEBHOOK;
     if (!webhookUrl) return res.status(500).json({ ok: false, error: "MAKE_CR_INGEST_WEBHOOK / MAKE_ACTIONS_WEBHOOK env var not set" });
     // Sort the inboxes first, so their files are in place when Make lists 05_Client Comments
-    try { await sortCommentInbox(notion, { maxMerged: 1 }); } catch (err) { console.warn("[scan-comments] inbox sort failed:", err.message); }
+    let inbox = null;
+    try { inbox = await sortCommentInbox(notion, { maxMerged: 1, budgetMs: 6000 }); } catch (err) { console.warn("[scan-comments] inbox sort failed:", err.message); }
     await fireWebhook(webhookUrl, { action: "cr-ingest", requestedAt: now() });
-    res.json({ ok: true });
+    res.json({ ok: true, inbox });
   });
 
   // POST /api/df/cr-ingest
