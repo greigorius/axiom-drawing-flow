@@ -653,6 +653,21 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.ok(Object.keys(dbx.written).some((k) => k.endsWith("random scan - why.txt")), "with a note saying why");
   assert.strictEqual(r.json.sorted.length, 1); assert.strictEqual(r.json.check.length, 1);
   ok("comment inbox: renamed into 05_Client Comments; what can't be placed goes to Check with a note");
+
+  // An earlier round from before Drawing Flow kept submissions: the MDS is the record (S5 went
+  // out on 8 Apr), so a P02 S5 comment is filed even though only A4.5 C01 is out now
+  const saved = { ...pages.dwg1.properties };
+  Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG), "Rev": sel("C01"), "Item": rel("task1"),
+    "S5 Submit Date (Actual)": { date: { start: "2026-04-08" } } });
+  dbx.files = { [`${IN}/FOS-Review_02552_${DWG}_S5_P02.pdf`]: 1, [`${IN}/FOS-Review_02552_${DWG}_S4_P01.pdf`]: 1 };
+  submissions = [{ id: "subA45", properties: { "Status": sel("Issued"), "Stage": sel("A4.5"), "Revision": sel("C01"),
+    "Submission": title(`24-367-003_${DWG}_A4.5_R2`), "Drawing": rel("dwg1"), "Item": rel() } }];
+  r = await call("POST /api/df/sort-comment-inbox");
+  assert.ok(dbx.files[`${CC}/261215_F&P_003_S5_P02_${DWG}.pdf`], JSON.stringify(r.json));
+  assert.ok(dbx.files[`${IN}/Check/FOS-Review_02552_${DWG}_S4_P01.pdf`], "S4 has no submit date on the MDS → Check");
+  assert.match(r.json.check[0].reason, /no S4 Submit Date on the MDS/);
+  pages.dwg1.properties = saved;
+  ok("comment inbox: past comments for a round before Drawing Flow are filed from the MDS record");
   delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; delete env.MAKE_ISSUE_FILES_WEBHOOK;
 
   // ── No client approval: issued to a supplier, not finished ──────────────

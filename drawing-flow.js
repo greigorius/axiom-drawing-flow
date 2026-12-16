@@ -1275,9 +1275,10 @@ async function dropboxWriteText(path, text) {
 }
 const yymmdd = (iso) => { const d = new Date(iso || Date.now()); return d.toISOString().slice(2, 10).replace(/-/g, ""); };
 
-// A drawing named in the file that has no submission records (its comments predate Drawing
-// Flow): the MDS gives the item; the name must give the revision, and the stage unless the
-// revision says it (C01… is A4.5).
+// A round with no submission record (it went out before Drawing Flow kept submissions): the MDS
+// is the record — its {S4|S5|C01} Submit Date (Actual) says the stage went out, and its Item
+// gives the item. The name must give the revision, and the stage unless the revision says it
+// (C01… is A4.5); the revision must be earlier than the drawing's current one.
 async function pastFromMds(notion, filename) {
   const base = filename.replace(/\.pdf$/i, "").toUpperCase();
   const tokens = base.split(/[\s_()\[\],+]+/).filter(Boolean);
@@ -1291,10 +1292,15 @@ async function pastFromMds(notion, filename) {
   const stageNamed = tokens.map((t) => normalizeStage(t)).find((t) => COMMENT_STAGES.includes(t));
   const stage = stageNamed || (/^C/.test(rev) ? "A4.5" : null);
   if (!stage) return { reason: `${numbers[0]} ${rev} has no record of which stage it went out at. Add the stage (S4 or S5) to the name.` };
+  const dateKey = stage === "A4.5" ? "C01" : stage;
+  const sent = page.properties?.[`${dateKey} Submit Date (Actual)`]?.date?.start;
+  if (!sent) return { reason: `${numbers[0]} has no ${dateKey} Submit Date on the MDS, so there's no record of it going out at ${stage}. Check the stage and revision.` };
+  const current = getProp(page, "Rev", "select");
+  if (current && revRank(rev) > revRank(current)) return { reason: `${numbers[0]} ${rev} is later than the drawing's current revision (${current}). Check the revision.` };
   const itemId = (getProp(page, "Item", "relation") || [])[0];
   if (!itemId) return { reason: `${numbers[0]} isn't linked to an item on the MDS, so it can't be filed.` };
   const itemPage = await notion.pages.retrieve({ page_id: itemId });
-  const item = (Object.values(itemPage.properties || {}).find((p) => p.type === "title")?.title || []).map((t) => t.plain_text || t.text?.content || "").join("");
+  const item = (Object.values(itemPage.properties || {}).find((p) => Array.isArray(p.title))?.title || []).map((t) => t.plain_text || t.text?.content || "").join("");
   const m = String(item).match(/suffix\s*(\d{1,4}(?:_\d{1,2})?)/i);
   if (!m) return { reason: `${numbers[0]}'s item ("${item}") has no Suffix number.` };
   return { entry: { itemNo: m[1], drawingNo: numbers[0], stage, revision: rev } };
@@ -1334,7 +1340,7 @@ async function sortCommentInbox(notion) {
       const date = yymmdd(f.server_modified);
       let r = placeInboxFile(f.name, { waiting, past, known, date });
       // Comments from before Drawing Flow kept submissions: the drawing is only on the MDS
-      if (!r.ok && /^No drawing on this project/.test(r.reason)) {
+      if (!r.ok && (/^No drawing on this project/.test(r.reason) || /no record of it being issued/.test(r.reason))) {
         const fromMds = await pastFromMds(notion, f.name);
         if (fromMds.entry) r = placeInboxFile(f.name, { waiting, past: [...past, fromMds.entry], known, date });
         else if (fromMds.reason) r = { ok: false, reason: fromMds.reason };
