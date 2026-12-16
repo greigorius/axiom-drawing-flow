@@ -247,6 +247,17 @@ ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`$
     assert.match(t.placeInboxFile(`AXS ${D2}.pdf`, { waiting: [], past, known: [], date: "261216" }).reason, /past comments\. Add the revision/);
     // a revision never issued → Check
     assert.match(t.placeInboxFile(`AXS ${D2} P07.pdf`, { waiting: [], past, known: [], date: "261216" }).reason, /no record of it being issued/); });
+  ok("inbox: a near-twin drawing number out for comment (PP-ZZ-…34070 at S4) doesn't capture comments for PP-XX-…34070 S5 P02", () => {
+    const row = (d, stage, revision, itemNo) => ({ drawingNo: d, stage, revision, itemNo });
+    const w = [row("EIT-TMJ-PP-ZZ-D-I-34070", "S4", "P01", "010"), row("EIT-TMJ-PP-ZZ-D-I-34071", "S4", "P01", "010")];
+    const p = [row("EIT-TMJ-PP-XX-D-I-34070", "S5", "P02", "011"), row("EIT-TMJ-PP-XX-D-I-34071", "S5", "P02", "011")];
+    for (const d of ["34070", "34071"]) {
+      const r = t.placeInboxFile(`260325_S5_P02_FP_EIT-TMJ-PP-XX-D-I-${d}.pdf`, { waiting: w, past: p, known: [], date: "260325" });
+      assert.strictEqual(r.ok, true, r.reason);
+      assert.strictEqual(r.name, `260325_F&P_011_S5_P02_EIT-TMJ-PP-XX-D-I-${d}.pdf`);
+    }
+    // the short number alone still finds the one drawing that has it
+    assert.strictEqual(t.placeInboxFile(`FP 34070 S4 P01.pdf`, { waiting: w.slice(0, 1), past: [], known: [], date: "260325" }).ok, true); });
   ok("inbox: names as downloaded from the client system (Dec 2026)", () => {
     const P = "EIT-TMJ-AA-B3-D-I-", w = [
       { itemNo: "200", drawingNo: P + "24210", stage: "S4", revision: "P02" },

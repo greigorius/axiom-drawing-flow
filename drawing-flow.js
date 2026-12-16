@@ -1184,7 +1184,7 @@ const INBOX_NOISE  = new Set(["COMMENT", "COMMENTS", "COMMENTED", "MARKUP", "MAR
 // The usual commenters and how they appear in comment file names (Dec 2026). Any of the spellings
 // on the right, in a file name, gives the short name on the left.
 const COMMENTERS = [
-  { name: "F&P", seen: ["F&P", "FOS", "F+P", "FOSTER", "FOSTERS", "FOSTER & PARTNERS", "FOSTER AND PARTNERS", "FOSTER + PARTNERS", "FOSTER+PARTNERS"] },  // Foster & Partners
+  { name: "F&P", seen: ["F&P", "FP", "FOS", "F+P", "FOSTER", "FOSTERS", "FOSTER & PARTNERS", "FOSTER AND PARTNERS", "FOSTER + PARTNERS", "FOSTER+PARTNERS"] },  // Foster & Partners
   { name: "AXS", seen: ["AXS", "AXIS"] },                                                                                     // Axis
   { name: "LOR", seen: ["LOR", "LAING", "LAING O ROURKE", "LAING O'ROURKE", "LAINGOROURKE"] },               // Laing O'Rourke
   { name: "WSP", seen: ["WSP"] },
@@ -1197,9 +1197,11 @@ const drawingShort = (dwg) => { const m = String(dwg).match(/(\d{4,})(?!.*\d)/);
 // (graded or complete, or known only from the MDS), for comments filed after the event: those
 // need the revision in the name. `known` are commenters already used in the project's names.
 const revRank = (rev) => { const m = String(rev || "").toUpperCase().match(/^([A-Z]+)(\d+)/); return m ? (m[1] === "P" ? 0 : m[1] === "C" ? 1000 : 2000) + Number(m[2]) : -1; };
-function matchDrawing(base, list) {
+// The full drawing number wins; the short number (…34070) only when no full number matches at
+// all, so PP-XX-…34070's comments don't land on PP-ZZ-…34070 because it's the one out now
+function matchDrawing(base, list, allowShort = true) {
   let hits = list.filter((w) => tokenIn(base, w.drawingNo));
-  if (!hits.length) hits = list.filter((w) => { const sh = drawingShort(w.drawingNo); return sh && tokenIn(base, sh); });
+  if (!hits.length && allowShort) hits = list.filter((w) => { const sh = drawingShort(w.drawingNo); return sh && tokenIn(base, sh); });
   return hits;
 }
 function placeInboxFile(filename, { waiting, past = [], known = [], date }) {
@@ -1212,7 +1214,8 @@ function placeInboxFile(filename, { waiting, past = [], known = [], date }) {
 
   // Out for comment now: the drawing must match one waiting submission
   let sub = null, isPast = false, drawingNo = null;
-  const hits = matchDrawing(base, waiting);
+  const allowShort = ![...waiting, ...past].some((w) => tokenIn(base, w.drawingNo));
+  const hits = matchDrawing(base, waiting, allowShort);
   const drawings = [...new Set(hits.map((w) => w.drawingNo))];
   if (drawings.length > 1) return { ok: false, reason: `The name matches more than one drawing waiting for comments (${drawings.join(", ")}). Save one PDF per drawing.` };
   if (drawings.length === 1) {
@@ -1222,7 +1225,7 @@ function placeInboxFile(filename, { waiting, past = [], known = [], date }) {
   }
   // Otherwise an earlier round: past comments, filed for the record. The revision must be named.
   if (!sub) {
-    const pHits = matchDrawing(base, past);
+    const pHits = matchDrawing(base, past, allowShort);
     const pDrawings = [...new Set(pHits.map((w) => w.drawingNo))];
     if (pDrawings.length > 1) return { ok: false, reason: `The name matches more than one drawing (${pDrawings.join(", ")}). Save one PDF per drawing.` };
     if (!drawingNo && !pDrawings.length) return { ok: false, reason: "No drawing on this project matches the name. Check the drawing number." };
@@ -1336,7 +1339,17 @@ async function pdfPagesText(bytes) {
   const { text } = await extractText(pdf, { mergePages: false });
   return Array.isArray(text) ? text : [String(text || "")];
 }
-const pageNumbers = (text) => String(text || "").toUpperCase().match(PAGE_DWG_RE) || [];
+// The drawing numbers a page shows as its own: not the ones it refers to ("REF: …-34300+",
+// "SEE …"), which on a busy sheet can outnumber its title block's
+const pageNumbers = (text) => {
+  const up = String(text || "").toUpperCase(), out = [];
+  for (const m of up.matchAll(PAGE_DWG_RE)) {
+    const before = up.slice(Math.max(0, m.index - 12), m.index), after = up[m.index + m[0].length] || "";
+    if (/(REF|SEE|REFER TO|REFERENCE)\s*[:.]?\s*$/.test(before) || after === "+") continue;
+    out.push(m[0]);
+  }
+  return out;
+};
 const revsIn = (text) => [...new Set(String(text || "").toUpperCase().match(/(?<![A-Z0-9])[PC]\d{2,3}(?![A-Z0-9])/g) || [])].sort((a, b) => revRank(a) - revRank(b));
 // Which drawing each page belongs to: the MDS drawing number printed on it most often (the last
 // one printed if tied, usually the title block's). A page with none is a continuation of the page
@@ -1408,7 +1421,9 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
     const queue = [...box.files];
     for (let qi = 0; qi < queue.length; qi++) {
       const f = queue[qi];
-      const date = yymmdd(f.server_modified);
+      // the comments' date: a YYMMDD at the start of the name, else when the file reached Dropbox
+      const named = f.name.match(/^(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?=[_\s-])/);
+      const date = named ? named[0] : yymmdd(f.server_modified);
       let r = placeInboxFile(f.name, { waiting, past, known, date }), parts = null;
       // Comments from before Drawing Flow kept submissions: the drawing is only on the MDS
       if (!r.ok && (/^No drawing on this project/.test(r.reason) || /no record of it being issued/.test(r.reason))) {
@@ -1432,7 +1447,8 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
           else {
             // Named after the original, with the drawing number (and the revision printed on its
             // sheets, when the name has none)
-            const stem = f.name.replace(/\.pdf$/i, "").slice(0, 120), namedRev = /(^|[^A-Z0-9])[PC]\d{2,3}([^A-Z0-9]|$)/i.test(stem);
+            const stem = f.name.replace(/\.pdf$/i, "").replace(/[A-Z0-9]{2,}(?:-[A-Z0-9]{1,8}){3,}/gi, "").replace(/[_\s]{2,}/g, "_").replace(/^[_\s]+|[_\s]+$/g, "").slice(0, 120) || "Comments",
+              namedRev = /(^|[^A-Z0-9])[PC]\d{2,3}([^A-Z0-9]|$)/i.test(stem);
             parts = [...groups].map(([number, idx]) => {
               const rv = revsIn(idx.map((i) => texts[i]).join("\n"));
               return { number, idx, name: `${stem}_${number}${namedRev || !rv.length ? "" : "_" + rv[rv.length - 1]}.pdf` };
