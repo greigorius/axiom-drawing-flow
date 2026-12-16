@@ -235,6 +235,15 @@ ok("short path roundtrip", () => assert.strictEqual(t.toShortDropboxPath(full(`$
     assert.strictEqual(n(`34260 Axis markup.pdf`), `261215_AXS_024_S5_P03_${D1}.pdf`);
     assert.strictEqual(n(`Laing O Rourke - 34260 - P03.pdf`), `261215_LOR_024_S5_P03_${D1}.pdf`);
     assert.strictEqual(n(`wsp_34261.pdf`), `261215_WSP_024_S5_P03_${D2}.pdf`); });
+  ok("inbox: names as downloaded from the client system (Dec 2026)", () => {
+    const P = "EIT-TMJ-AA-B3-D-I-", w = [
+      { itemNo: "200", drawingNo: P + "24210", stage: "S4", revision: "P02" },
+      { itemNo: "201", drawingNo: P + "24214", stage: "A4.5", revision: "C01" },
+      { itemNo: "201", drawingNo: P + "24217", stage: "A4.5", revision: "C01" } ];
+    const n = (f) => t.placeInboxFile(f, { waiting: w, known: [], date: "261216" }).name;
+    assert.strictEqual(n("AXS Comments _ EIT-TMJ-AA-B3-D-I-24217_C01.pdf"), "261216_AXS_201_A4.5_C01_EIT-TMJ-AA-B3-D-I-24217.pdf");
+    assert.strictEqual(n("EIT-TMJ-AA-B3-D-I-24214_AXS Comments.pdf"), "261216_AXS_201_A4.5_C01_EIT-TMJ-AA-B3-D-I-24214.pdf");
+    assert.strictEqual(n("FOS-Review_02552_EIT-TMJ-AA-B3-D-I-24210_P02.pdf"), "261216_F&P_200_S4_P02_EIT-TMJ-AA-B3-D-I-24210.pdf"); });
   ok("inbox: two usual commenters in one name → Check", () => assert.match(place(`FOS WSP ${D1}.pdf`).reason, /more than one commenter/));
   ok("inbox: two drawings in one name → Check", () => assert.match(place("F&P 34260 and 34261.pdf").reason, /more than one drawing/));
   ok("inbox: a rev that isn't out → Check", () => assert.match(place(`F&P ${D1} P01.pdf`).reason, /isn't out for comment/));
