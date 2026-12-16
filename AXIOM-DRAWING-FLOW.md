@@ -619,3 +619,14 @@ progress between runs (Netlify Blobs store `comment-splits`). Whatever is left i
 `netlify/functions/sort-inbox-background.js`, a Background Function (up to 15 minutes, available on
 Personal plans), which works through the rest and then fires the comment scan. While it runs, the
 quick runs leave merged PDFs to it. The cockpit gets a notification either way.
+
+### Tidy 05_Client Comments (16 Dec 2026)
+
+`GET /api/df/tidy-client-comments` lists what would happen (nothing changes): every comment PDF in a
+project's `05_Client Comments` whose round is not out for comment (no Issued submission for that
+drawing, stage and revision) would go to `Reviewed/R_{name}`; the rest stay. Add `?run=yes` (or POST)
+to do it, in the background function: each moved file is logged on the MDS (`{Stage} Comments`,
+`{Stage} Client Reviewers`) if it isn't already, and added to the Comment Paths of its graded or
+complete submission. A cockpit notification reports what moved, what stayed and what was skipped
+(names not in the comment format, grade returns).
+

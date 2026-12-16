@@ -1603,6 +1603,85 @@ async function sortCommentInbox(notion, { maxMerged = 2, budgetMs = 20000, backg
   return summary;
 }
 
+// ── Tidy 05_Client Comments (Dec 2026) ───────────────────────────────────────
+// 05_Client Comments should hold only comments still waiting for the DM: rounds out for comment
+// (an Issued submission). Everything else there — graded or complete rounds, rounds from before
+// Drawing Flow, comments the two-day scan window never reached — goes to Reviewed as R_{name},
+// logged on the MDS ({Stage} Comments, {Stage} Client Reviewers) if it isn't already, and added to
+// the Comment Paths of its graded or complete submission when there is one. GET plans it (nothing
+// changes); POST runs it in the background function.
+async function planTidyComments(notion) {
+  const projects = await dropboxList(`${DROPBOX_ROOT}/Drawing Submissions`);
+  if (projects === null) return { skipped: true, reason: "Dropbox isn't set up for Drawing Flow" };
+  const plan = { move: [], keep: [], skip: [] };
+  for (const p of projects.filter((e) => e[".tag"] === "folder")) {
+    const folder = `${p.path_display}/${FOLDER.CLIENT_COMMENTS}`;
+    const files = (await dropboxList(folder)).filter((e) => e[".tag"] === "file" && /\.pdf$/i.test(e.name));
+    if (!files.length) continue;
+    const subs = (await queryAll(notion, SUBMISSIONS_DB, { property: "Submission", title: { starts_with: `${p.name}-` } })).map((pg) => {
+      const stage = getProp(pg, "Stage", "select");
+      const { drawingNo } = parseSubmissionTitle(getProp(pg, "Submission", "title"), stage);
+      return { id: pg.id, page: pg, stage, drawingNo: String(drawingNo || "").toUpperCase(), revision: String(getProp(pg, "Revision", "select") || "").toUpperCase(),
+               status: getProp(pg, "Status", "select"), round: getProp(pg, "QA Round", "number") || 0 };
+    });
+    for (const f of files) {
+      if (isGradeReturnName(f.name)) { plan.skip.push({ project: p.name, file: f.name, reason: "a grade return, not comments" }); continue; }
+      const c = parseClientCommentName(f.name.replace(/\.pdf$/i, ""));
+      if (!c.ok || !c.stage || !c.revision) { plan.skip.push({ project: p.name, file: f.name, reason: c.ok ? "no stage or revision in the name" : c.error }); continue; }
+      const same = subs.filter((s) => s.drawingNo === c.drawingNo.toUpperCase() && s.stage === c.stage && s.revision === c.revision);
+      if (same.some((s) => s.status === "Issued")) { plan.keep.push({ project: p.name, file: f.name, reason: `${c.stage} ${c.revision} is out for comment (waiting for your review)` }); continue; }
+      const graded = same.filter((s) => s.status === "Graded" || s.status === "Complete").sort((a, b) => b.round - a.round)[0] || null;
+      plan.move.push({ project: p.name, file: f.name, path: f.path_display, ...c, why: graded ? `${c.stage} ${c.revision} is ${graded.status.toLowerCase()}` : `no ${c.stage} ${c.revision} out for comment`, submissionId: graded?.id || null });
+    }
+  }
+  return plan;
+}
+async function tidyClientComments(notion, { timeLeft = () => Infinity } = {}) {
+  const plan = await planTidyComments(notion);
+  if (plan.skipped) return plan;
+  const done = { moved: [], logged: 0, attached: 0, left: [], problems: [] };
+  for (const m of plan.move) {
+    if (timeLeft() < 4000) { done.left.push(m.file); continue; }
+    try {
+      const move = computeReviewedMove(m.path);
+      if (!move) { done.problems.push({ file: m.file, reason: "couldn't work out where Reviewed is" }); continue; }
+      // On the MDS, if it isn't there yet
+      const dwg = (await queryAll(notion, DRAWINGS_DB, { property: "Drawing Number", title: { equals: m.drawingNo } }))[0];
+      if (dwg && COMMENT_STAGES.includes(m.stage)) {
+        const prop = `${m.stage} Comments`, rprop = `${m.stage} Client Reviewers`;
+        const rt = dwg.properties?.[prop]?.rich_text ?? [];
+        const ms = dwg.properties?.[rprop]?.multi_select ?? [];
+        const text = rt.map((r) => r.plain_text ?? r.text?.content ?? "").join("").toLowerCase();
+        const props = {};
+        if (!text.includes(m.file.toLowerCase())) {
+          props[prop] = { rich_text: [...rt.map((r) => ({ type: "text", text: { content: r.plain_text ?? r.text?.content ?? "", link: r.href ? { url: r.href } : r.text?.link || null } })),
+            ...(rt.length ? [{ type: "text", text: { content: ", " } }] : []), { type: "text", text: { content: m.file } }] };
+          done.logged++;
+        }
+        if (!ms.some((o) => o.name === m.commenter)) props[rprop] = { multi_select: [...ms.map((o) => ({ name: o.name })), { name: m.commenter }] };
+        if (Object.keys(props).length) await notion.pages.update({ page_id: dwg.id, properties: props });
+      }
+      // Moved before the submission is told where it is
+      try { await dropboxCall("files/move_v2", { from_path: move.from, to_path: move.to, autorename: false }); }
+      catch (e) {
+        if (/to\/conflict/.test(e.body || "")) { done.problems.push({ file: m.file, reason: `Reviewed already has ${move.newFilename}; left in 05_Client Comments` }); continue; }
+        throw e;
+      }
+      if (m.submissionId) {
+        const sub = await notion.pages.retrieve({ page_id: m.submissionId });
+        const paths = readPathList(sub, "Comment Paths"), short = toShortDropboxPath(move.to), base = m.file.toLowerCase();
+        if (!paths.some((x) => x.toLowerCase().replace(/^.*\//, "").replace(/^r_/, "") === base)) {
+          paths.push(short);
+          await notion.pages.update({ page_id: m.submissionId, properties: { "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) } } });
+          done.attached++;
+        }
+      }
+      done.moved.push(m.file);
+    } catch (err) { done.problems.push({ file: m.file, reason: err.message }); }
+  }
+  return { ...done, kept: plan.keep.length, skipped: plan.skip };
+}
+
 // Issue (Dec 2026): Drawing Flow moves the drawing's files itself — the PDF, DWGs and anything
 // else carrying the drawing number in Ready For Issue — to 04_Issued in ONE Dropbox request
 // (move_batch_v2). Make's Issue Files scenario moved them one call per file, and when several
@@ -3242,6 +3321,30 @@ module.exports = function mountDrawingFlow(app, notion) {
 
   // POST /api/df/sort-comment-inbox — sort every project's 00_Inbox now (also runs before each
   // scheduled scan). Returns what was renamed and what went to Check.
+  // Tidy 05_Client Comments: GET shows what would move to Reviewed (nothing changes); POST does it,
+  // in the background function when deployed (it can take a few minutes), else right here
+  app.get("/api/df/tidy-client-comments", async (req, res) => {
+    try {
+      // ?run=yes from the address bar does it (in the background); without it, it only shows the plan
+      if (req.query?.run === "yes" && process.env.URL) {
+        const r = await fetch(`${process.env.URL}/.netlify/functions/sort-inbox-background`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ task: "tidy" }) });
+        return res.json({ ok: r.status === 202, started: r.status === 202, note: "Running in the background: a notification in the cockpit says what moved when it's done." });
+      }
+      const plan = await planTidyComments(notion);
+      const list = (xs) => (xs || []).map(({ file, project, why, reason }) => ({ project, file, ...(why ? { why } : {}), ...(reason ? { reason } : {}) }));
+      res.json({ ok: true, dryRun: true, toMove: (plan.move || []).length, toKeep: (plan.keep || []).length, move: list(plan.move), keep: list(plan.keep), skip: list(plan.skip) });
+    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
+  });
+  app.post("/api/df/tidy-client-comments", async (req, res) => {
+    try {
+      if (process.env.URL) {
+        const r = await fetch(`${process.env.URL}/.netlify/functions/sort-inbox-background`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ task: "tidy" }) });
+        return res.json({ ok: r.status === 202, background: true });
+      }
+      res.json({ ok: true, ...(await runTidyComments(notion, 8000)) });
+    } catch (err) { res.status(500).json({ ok: false, error: err.message }); }
+  });
+
   app.post("/api/df/sort-comment-inbox", async (req, res) => {
     try { res.json({ ok: true, ...(await sortCommentInbox(notion, { maxMerged: 1, budgetMs: 7000 })) }); }
     catch (err) { console.error("[sort-comment-inbox]", err); res.status(500).json({ ok: false, error: err.message }); }
@@ -5024,3 +5127,19 @@ module.exports = function mountDrawingFlow(app, notion) {
 
 // The comment inbox sorter, for the scheduled scan (netlify/functions/scan-comments-cron.js)
 module.exports.sortCommentInbox = sortCommentInbox;
+// Tidy 05_Client Comments and say so in the cockpit (the background function calls this)
+async function runTidyComments(notion, budgetMs = 12 * 60 * 1000) {
+  const started = Date.now();
+  const r = await tidyClientComments(notion, { timeLeft: () => budgetMs - (Date.now() - started) });
+  if (r.skipped) return r;
+  try {
+    await addNotification({ type: r.problems.length ? "warning" : "success", filename: null,
+      message: `05_Client Comments tidied: ${r.moved.length} moved to Reviewed (${r.logged} newly logged on the MDS, ${r.attached} added to their graded submissions); ${r.kept} left for review.` +
+        (r.left.length ? ` ${r.left.length} still to do: run it again.` : "") +
+        (r.problems.length ? ` Not moved: ${r.problems.map((x) => `${x.file} (${x.reason})`).join("; ")}.` : "") +
+        (r.skipped.length ? ` Skipped (name not in the comment format): ${r.skipped.map((x) => x.file).join(", ")}.` : "") });
+  } catch {}
+  return r;
+}
+module.exports.runTidyComments = runTidyComments;
+

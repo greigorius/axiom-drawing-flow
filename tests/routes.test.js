@@ -754,6 +754,35 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   }
   ok("comment inbox: a split left half done by an earlier run is finished, not started again");
 
+  // Tidy 05_Client Comments: comments for a round out for comment stay; a graded round's and a
+  // round from before Drawing Flow go to Reviewed, logged on the MDS and attached where they belong
+  {
+    const keep = `261201_F&P_003_A4.5_C01_${DWG}.pdf`, graded = `260901_F&P_003_S5_P02_${DWG}.pdf`, legacy = `260101_LOR_003_S4_P01_${DWG}.pdf`, odd = "some scan.pdf";
+    dbx.files = Object.fromEntries([keep, graded, legacy, odd].map((n) => [`${CC}/${n}`, 1]));
+    const savedR = { ...pages.dwg1.properties };
+    Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG), "S5 Comments": { rich_text: [{ type: "text", text: { content: graded }, plain_text: graded }] }, "S5 Client Reviewers": { multi_select: [{ name: "F&P" }] } });
+    submissions = [
+      { id: "tk1", properties: { "Status": sel("Issued"), "Stage": sel("A4.5"), "Revision": sel("C01"), "Submission": title(`24-367-003_${DWG}_A4.5_R1`) } },
+      { id: "tg1", properties: { "Status": sel("Graded"), "Stage": sel("S5"), "Revision": sel("P02"), "QA Round": { number: 1 }, "Submission": title(`24-367-003_${DWG}_S5_R1`), "Comment Paths": { rich_text: [] } } },
+    ];
+    let plan = await call("GET /api/df/tidy-client-comments");
+    assert.deepEqual([plan.json.toMove, plan.json.toKeep, plan.json.skip.length], [2, 1, 1], JSON.stringify(plan.json));
+    assert.ok(dbx.files[`${CC}/${graded}`], "the dry run moves nothing");
+    updates.length = 0;
+    r = await call("POST /api/df/tidy-client-comments");
+    assert.deepEqual(r.json.moved.sort(), [graded, legacy].sort(), JSON.stringify(r.json));
+    assert.ok(dbx.files[`${CC}/${keep}`] && dbx.files[`${CC}/${odd}`], "the live round and the odd name stay");
+    assert.ok(dbx.files[`${CC}/Reviewed/R_${graded}`] && dbx.files[`${CC}/Reviewed/R_${legacy}`]);
+    const s4 = updates.find((u) => u.properties["S4 Comments"]);
+    assert.strictEqual(s4.properties["S4 Comments"].rich_text.pop().text.content, legacy, "the legacy one is logged at S4");
+    assert.deepEqual(s4.properties["S4 Client Reviewers"].multi_select, [{ name: "LOR" }]);
+    assert.ok(!updates.some((u) => u.properties["S5 Comments"]), "the graded one was already logged");
+    assert.match(updates.find((u) => u.page_id === "tg1").properties["Comment Paths"].rich_text[0].text.content, /Reviewed\/R_260901_F&P_003_S5_P02/);
+    assert.strictEqual(r.json.kept, 1);
+    pages.dwg1.properties = savedR; submissions = [];
+  }
+  ok("tidy 05_Client Comments: older comments go to Reviewed, logged and attached; the live round stays");
+
   // A merged PDF logged whole by the earlier version: its entries come off the MDS, and it goes back
   // into 00_Inbox and is split
   const OLD = "R_261216_F&P_COMBINED_S5_2-drawings.pdf";

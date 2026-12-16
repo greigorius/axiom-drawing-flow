@@ -13,7 +13,13 @@ const WEBHOOK = process.env.MAKE_CR_INGEST_WEBHOOK || process.env.MAKE_ACTIONS_W
 exports.handler = async (event) => {
   try { require("@netlify/blobs").connectLambda(event); } catch {}
   const { Client } = require("@notionhq/client");
-  const { sortCommentInbox } = require("../../drawing-flow");
+  const { sortCommentInbox, runTidyComments } = require("../../drawing-flow");
+  let task = null; try { task = JSON.parse(event.body || "{}").task || null; } catch {}
+  if (task === "tidy") {   // move the older comments in 05_Client Comments to Reviewed
+    try { console.log("[tidy-background]", JSON.stringify(await runTidyComments(new Client({ auth: process.env.NOTION_TOKEN })))); }
+    catch (err) { console.error("[tidy-background] failed:", err.message); return { statusCode: 500 }; }
+    return { statusCode: 200 };
+  }
   let r;
   try {
     r = await sortCommentInbox(new Client({ auth: process.env.NOTION_TOKEN }), { maxMerged: 20, budgetMs: 12 * 60 * 1000, background: true });
