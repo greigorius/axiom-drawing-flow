@@ -21,10 +21,12 @@ const blobs = { getStore: () => ({
 const webhooks = [];
 // Dropbox, for the moves Drawing Flow makes itself: a folder of files, calls recorded, and a
 // queue of statuses to answer with first (e.g. a 429) before behaving normally.
-const dbx = { files: {}, folders: new Set(), calls: [], once: {}, written: {} };   // once[endpoint] = replies to give first
+const dbx = { files: {}, folders: new Set(), calls: [], once: {}, written: {}, content: {} };
+let extraDwgs = [];   // more MDS rows for a test   // once[endpoint] = replies to give first
 const dbxReply = (status, obj, headers = {}) => ({ ok: status < 300, status, headers: { get: (k) => headers[k] ?? null }, text: async () => JSON.stringify(obj), json: async () => obj });
 const dropboxFake = (url, opts) => {
   if (/oauth2\/token/.test(url)) return dbxReply(200, { access_token: "tok", expires_in: 14400 });
+  if (/content\.dropboxapi\.com\/2\/files\/download/.test(url)) { const b = dbx.content[JSON.parse(opts.headers["Dropbox-API-Arg"]).path]; return { ok: !!b, status: b ? 200 : 409, arrayBuffer: async () => b ? b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) : new ArrayBuffer(0), text: async () => "" }; }
   if (/content\.dropboxapi\.com/.test(url)) { dbx.written[JSON.parse(opts.headers["Dropbox-API-Arg"]).path] = String(opts.body); return dbxReply(200, {}); }
   const ep = url.replace("https://api.dropboxapi.com/2/", ""), body = JSON.parse(opts.body);
   dbx.calls.push({ ep, body });
@@ -117,7 +119,7 @@ const notion = {
       : f.includes("Suffix 109")   ? [pages.task109]
       : f.includes("Suffix 777")   ? [pages.task777pcsa, pages.task777]
       : [] };
-    if (database_id === "DWGS")  return { results: [pages.dwg1] };
+    if (database_id === "DWGS")  return { results: [pages.dwg1, ...extraDwgs] };
     if (database_id === "TEAM")  return { results: [pages.dtGF, pages.dtAI] };
     if (database_id === "SUBS") {
       let r = submissions.filter((s) => match(s, filter));
@@ -668,6 +670,33 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.match(r.json.check[0].reason, /no S4 Submit Date on the MDS/);
   pages.dwg1.properties = saved;
   ok("comment inbox: past comments for a round before Drawing Flow are filed from the MDS record");
+
+  // A merged PDF of comments covering two drawings, for a round before Drawing Flow: the drawing
+  // numbers come off its pages; each drawing gets the comments logged at S5, and the PDF is filed once
+  const DWG2 = "EIT-TMJ-AA-B2-D-I-45130", MERGED = `${IN}/Foster comments batch 3.pdf`;
+  const savedP = { ...pages.dwg1.properties };
+  Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG), "Rev": sel("C01"), "S5 Submit Date (Actual)": { date: { start: "2026-04-08" } } });
+  extraDwgs = [{ id: "dwg2", properties: { "Drawing Number": title(DWG2), "Rev": sel("P03"), "S5 Submit Date (Actual)": { date: { start: "2026-04-08" } },
+    "S5 Comments": { rich_text: [{ type: "text", text: { content: "older.pdf" }, plain_text: "older.pdf" }] } } }];
+  dbx.files = { [MERGED]: 1 }; dbx.content = { [MERGED]: new Uint8Array(fs.readFileSync(__dirname + "/fixtures/merged-comments.pdf")) };
+  submissions = []; updates.length = 0;
+  r = await call("POST /api/df/sort-comment-inbox");
+  // no stage in the name and P revisions: it asks for the stage
+  assert.ok(dbx.files[`${IN}/Check/Foster comments batch 3.pdf`], JSON.stringify(r.json));
+  assert.match(r.json.check[0].reason, /covers 2 drawings .*Add the stage/);
+  dbx.files = { [`${IN}/Foster comments batch 3 S5.pdf`]: 1 }; dbx.content = { [`${IN}/Foster comments batch 3 S5.pdf`]: dbx.content[MERGED] };
+  r = await call("POST /api/df/sort-comment-inbox");
+  const filed = `${CC}/Reviewed/R_261215_F&P_COMBINED_S5_2-drawings.pdf`;
+  assert.ok(dbx.files[filed], JSON.stringify(r.json));
+  assert.deepEqual(r.json.sorted[0].drawings.slice().sort(), [DWG, DWG2]);
+  const logged = updates.filter((u) => u.properties["S5 Comments"]);
+  assert.strictEqual(logged.length, 2, "both drawings registered");
+  const d2 = logged.find((u) => u.page_id === "dwg2").properties;
+  assert.deepEqual(d2["S5 Comments"].rich_text.map((t) => t.text.content), ["older.pdf", ", ", "R_261215_F&P_COMBINED_S5_2-drawings.pdf (p.3)"]);
+  assert.deepEqual(d2["S5 Client Reviewers"].multi_select, [{ name: "F&P" }]);
+  assert.match(logged.find((u) => u.page_id === "dwg1").properties["S5 Comments"].rich_text.pop().text.content, /\(p\.1,2\)$/);
+  extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedP;
+  ok("comment inbox: a merged PDF is logged against each of its drawings and filed once in Reviewed");
   delete env.DROPBOX_APP_KEY; delete env.DROPBOX_APP_SECRET; delete env.DROPBOX_REFRESH_TOKEN; delete env.MAKE_ISSUE_FILES_WEBHOOK;
 
   // ── No client approval: issued to a supplier, not finished ──────────────

@@ -596,3 +596,20 @@ it back into 00_Inbox. Needs Drawing Flow's Dropbox settings (`DROPBOX_APP_KEY`,
 If a client comment PDF lands for a revision that has already been graded (graded from the client's email before the scan saw the file), cr-ingest no longer stops at "no Issued submission". It finds the **Graded** submission at the same stage and revision, logs the PDF on the MDS `{Stage} Comments` if it isn't there yet, adds the `Reviewed/R_` path to the submission's `Comment Paths`, and fires `move-files` (`reason: "late-comments"`) to file it in `Reviewed/`. The feed shows a **warning** saying whether the grade email has already gone (forward the PDF to the DT) or not (it will be linked when sent). This check runs before the dedupe, so a file an earlier scan logged but left loose in `05_Client Comments` is tidied on the next scan.
 
 The Review Comments column now uses comments logged at the submission's **own stage and revision**. It used to treat a drawing as commented if any comment stage had entries, so an A4.5 went straight to Review Comments on the strength of its S4/S5 comments.
+
+### Merged comment PDFs (16 Dec 2026)
+
+When a file's name doesn't place it, the sorter reads the drawing numbers off its pages (the PDF's
+text; scans with no text can't be read and go to Check). Up to two such PDFs a scheduled run, one
+from the cockpit's Sort inbox; the rest wait for the next run.
+
+- **One drawing on the pages:** its number (and the latest revision printed with it, if the name
+  has none) is added to the name, and it is placed as usual.
+- **Several drawings on the MDS:** not split. The stage comes from the name (S4, S5 or A4.5), or is
+  A4.5 when every drawing shows a C revision; otherwise it goes to Check asking for the stage. Each
+  drawing with that stage's Submit Date (Actual) gets the comments logged: `{Stage} Comments` gains
+  the file name with its pages (e.g. `… (p.1,2)`), linked to the PDF when Dropbox gives a shared
+  link, and the commenter is added to `{Stage} Client Reviewers`. The PDF goes once to
+  `05_Client Comments/Reviewed/R_{YYMMDD}_{Commenter}_COMBINED_{Stage}_{n}-drawings.pdf`. A
+  notification lists the drawings, any with no Submit Date at that stage (not logged), and any out
+  for comment at that stage now (save those pages as their own PDF if they belong to that round).
