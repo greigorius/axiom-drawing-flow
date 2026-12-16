@@ -275,6 +275,7 @@ const FOLDER = {
   GRADE_RETURNS:   "Grade Returns",     // LEGACY stage-folder layout only: {ProjectNo}/{Stage}/Grade Returns
   REVIEWED:        "Reviewed",          // …/Client Comments/Reviewed/R_{name} once the DM has graded
   INBOX:           "00_Inbox",          // …/05_Client Comments/00_Inbox: comment PDFs saved under any name, sorted on a schedule
+  INBOX_SPLIT:     "Split",             // …/00_Inbox/Split: merged comment PDFs, kept after being split one per drawing
   INBOX_CHECK:     "Check",             // …/00_Inbox/Check: files the sorter couldn't place, each with a .txt saying why
 };
 const REVIEWED_PREFIX = "R_";
@@ -1307,103 +1308,71 @@ async function pastFromMds(notion, filename) {
 }
 
 // ── Merged comment PDFs (Dec 2026) ───────────────────────────────────────────
-// Older comments sometimes come as one PDF covering several drawings, often for rounds that went out
-// before Drawing Flow. They aren't split: the drawing numbers are read off the pages (the title
-// blocks' text), each drawing on the MDS gets the comments logged against it ({Stage} Comments,
-// {Stage} Client Reviewers), and the PDF is filed once in Reviewed as
-// R_{YYMMDD}_{Commenter}_COMBINED_{Stage}_{n}-drawings.pdf. A PDF whose pages show just one drawing
-// is renamed as usual. Scanned PDFs with no text can't be read and go to Check.
+// Comments sometimes come as one PDF covering several drawings. When a file's name doesn't place
+// it, the drawing numbers are read off its pages (the title blocks' text), and a PDF covering
+// several drawings on the MDS is split: one PDF per drawing, named {original name}_{DrawingNo}
+// (plus the revision printed on its sheets when the name has none), saved back into 00_Inbox and
+// sorted like any other file. The original goes to 00_Inbox/Split. A PDF whose pages show one
+// drawing is placed under that name without being touched. Scans with no text go to Check.
 const PAGE_DWG_RE = /[A-Z0-9]{2,}(?:-[A-Z0-9]{1,8}){3,}/g;
 const MERGED_MAX_BYTES = 40 * 1024 * 1024;
+const dbxArg = (o) => JSON.stringify(o).replace(/[\u007f-￿]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 async function dropboxDownload(path) {
   await dropboxCall("files/get_metadata", { path });   // refreshes the token when it needs it
-  const r = await fetch("https://content.dropboxapi.com/2/files/download", { method: "POST", headers: {
-    Authorization: `Bearer ${dbxToken.v}`,
-    "Dropbox-API-Arg": JSON.stringify({ path }).replace(/[\u007f-￿]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")),
-  } });
+  const r = await fetch("https://content.dropboxapi.com/2/files/download", { method: "POST", headers: { Authorization: `Bearer ${dbxToken.v}`, "Dropbox-API-Arg": dbxArg({ path }) } });
   if (!r.ok) throw new Error(`Dropbox download ${r.status}`);
   return new Uint8Array(await r.arrayBuffer());
+}
+async function dropboxUploadBytes(path, bytes) {
+  const r = await fetch("https://content.dropboxapi.com/2/files/upload", { method: "POST", headers: {
+    Authorization: `Bearer ${dbxToken.v}`, "Content-Type": "application/octet-stream", "Dropbox-API-Arg": dbxArg({ path, mode: "add", autorename: false, mute: true }),
+  }, body: bytes });
+  if (!r.ok) throw new Error(`Dropbox couldn't save ${path.split("/").pop()} (${r.status})`);
 }
 // Text of each page: [string]
 async function pdfPagesText(bytes) {
   const { extractText, getDocumentProxy } = require("unpdf");
-  const pdf = await getDocumentProxy(bytes);
+  const pdf = await getDocumentProxy(bytes.slice());   // pdf.js takes over the buffer it's given
   const { text } = await extractText(pdf, { mergePages: false });
   return Array.isArray(text) ? text : [String(text || "")];
 }
-// Drawing numbers on the pages: Map number → { pages: [n], revs: [rev] } (revs as printed near it)
-function drawingsOnPages(pages) {
-  const out = new Map();
-  pages.forEach((t, i) => {
-    const up = String(t || "").toUpperCase();
-    const nums = [...new Set(up.match(PAGE_DWG_RE) || [])];
-    const revs = [...new Set((up.match(/(?<![A-Z0-9])[PC]\d{2,3}(?![A-Z0-9])/g) || []))];
-    for (const n of nums) { const d = out.get(n) || { pages: [], revs: new Set() }; d.pages.push(i + 1); revs.forEach((r) => d.revs.add(r)); out.set(n, d); }
+const pageNumbers = (text) => String(text || "").toUpperCase().match(PAGE_DWG_RE) || [];
+const revsIn = (text) => [...new Set(String(text || "").toUpperCase().match(/(?<![A-Z0-9])[PC]\d{2,3}(?![A-Z0-9])/g) || [])].sort((a, b) => revRank(a) - revRank(b));
+// Which drawing each page belongs to: the MDS drawing number printed on it most often (the last
+// one printed if tied, usually the title block's). A page with none is a continuation of the page
+// before (or, at the start, goes with the first drawing).
+function assignPages(perPage, onMds) {
+  const owner = perPage.map((nums) => {
+    const counts = new Map(); let last = null;
+    for (const n of nums) if (onMds.has(n)) { counts.set(n, (counts.get(n) || 0) + 1); last = n; }
+    if (!counts.size) return null;
+    const max = Math.max(...counts.values());
+    return counts.get(last) === max ? last : [...counts].find(([, c]) => c === max)[0];
   });
-  for (const d of out.values()) d.revs = [...d.revs].sort((a, b) => revRank(a) - revRank(b));
+  let prev = owner.find(Boolean) || null;
+  for (let i = 0; i < owner.length; i++) { owner[i] = owner[i] || prev; prev = owner[i]; }
+  const groups = new Map();
+  owner.forEach((n, i) => { if (n) { if (!groups.has(n)) groups.set(n, []); groups.get(n).push(i); } });
+  return groups;   // number → [page index], in order of first appearance
+}
+async function onMdsOf(notion, numbers) {
+  const out = new Set(), list = [...new Set(numbers)].slice(0, 60);
+  for (let i = 0; i < list.length; i += 20) {
+    const rows = await queryAll(notion, DRAWINGS_DB, { or: list.slice(i, i + 20).map((n) => ({ property: "Drawing Number", title: { equals: n } })) });
+    for (const pg of rows) out.add(String(getProp(pg, "Drawing Number", "title") || "").toUpperCase());
+  }
   return out;
 }
-function commenterInName(base, known, exclude) {
-  const usual = COMMENTERS.filter((c) => c.seen.some((sp) => tokenIn(base, sp))).map((c) => c.name);
-  if (usual.length > 1) return { reason: `The name mentions more than one commenter (${usual.join(", ")}).` };
-  if (usual.length) return { commenter: usual[0] };
-  const bits = new Set(exclude.flatMap((n) => String(n).toUpperCase().split(/[-.]/)));
-  const words = base.split(/[\s_()\[\],+]+/).filter((t) => !exclude.some((n) => tokenIn(t, n))).flatMap((t) => t.split("-")).filter(Boolean)
-    .filter((t) => { const u = t.toUpperCase(); return !INBOX_NOISE.has(u) && !bits.has(u) && !INBOX_REV_RE.test(u) && !/^\d+$/.test(u) && !["COMBINED", "MERGED", "SET", "ALL"].includes(u)
-      && !VALID_STAGES.includes(normalizeStage(u)) && !/^V\d+$/.test(u) && /[A-Z]/.test(u); });
-  const knownHit = known.find((k) => words.some((w) => w.toUpperCase() === k.toUpperCase()));
-  if (knownHit) return { commenter: knownHit };
-  if (words.length === 1 && /^[A-Za-z0-9&]{2,10}$/.test(words[0])) return { commenter: words[0].toUpperCase() };
-  return { reason: words.length ? `Couldn't tell who commented from: ${words.join(", ")}. Put their short name (e.g. F&P) in the file name.` : "Couldn't find who commented in the name. Put their short name (e.g. F&P) in the file name." };
-}
-// The drawings of a merged PDF that are on the MDS, and the one stage to log them at.
-// → { ok, stage, commenter, drawings: [{ page, number, rev, pages }], waitingNow: [number] } or { ok:false, reason }
-async function placeMergedFile(notion, filename, found, { known, waiting }) {
-  const numbers = [...found.keys()].slice(0, 60);
-  const mds = [];
-  for (let i = 0; i < numbers.length; i += 20) {
-    const chunk = numbers.slice(i, i + 20);
-    mds.push(...await queryAll(notion, DRAWINGS_DB, { or: chunk.map((n) => ({ property: "Drawing Number", title: { equals: n } })) }));
+async function splitPdf(bytes, groups) {
+  const { PDFDocument } = require("pdf-lib");
+  const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const out = [];
+  for (const [number, idx] of groups) {
+    const doc = await PDFDocument.create();
+    (await doc.copyPages(src, idx)).forEach((pg) => doc.addPage(pg));
+    out.push({ number, pages: idx.map((i) => i + 1), bytes: await doc.save() });
   }
-  const drawings = mds.map((pg) => { const n = String(getProp(pg, "Drawing Number", "title") || "").toUpperCase(); return { page: pg, number: n, ...(found.get(n) || {}) }; }).filter((d) => d.pages);
-  if (!drawings.length) return { ok: false, reason: `None of the drawing numbers on its ${found.size ? "pages" : "pages (no text could be read; it may be a scan)"} are on the MDS.` };
-  const base = filename.replace(/\.pdf$/i, "");
-  const who = commenterInName(base, known, drawings.map((d) => d.number));
-  if (!who.commenter) return { ok: false, reason: who.reason };
-  const tokens = base.toUpperCase().split(/[\s_()\[\],+]+/).filter(Boolean);
-  const named = [...new Set(tokens.map((t) => normalizeStage(t)).filter((t) => COMMENT_STAGES.includes(t)))];
-  if (named.length > 1) return { ok: false, reason: `The name has more than one stage (${named.join(", ")}).` };
-  let stage = named[0] || null;
-  if (!stage) { // a C revision on every drawing means A4.5; otherwise the name must say
-    const latest = drawings.map((d) => d.revs[d.revs.length - 1]);
-    if (latest.every((r) => /^C/.test(r || ""))) stage = "A4.5";
-    else return { ok: false, reason: `It covers ${drawings.length} drawings (${drawings.map((d) => d.number).join(", ")}). Add the stage (S4, S5 or A4.5) to the name so they're logged against the right round.` };
-  }
-  const dateKey = stage === "A4.5" ? "C01" : stage;
-  const notSent = drawings.filter((d) => !d.page.properties?.[`${dateKey} Submit Date (Actual)`]?.date?.start).map((d) => d.number);
-  if (notSent.length === drawings.length) return { ok: false, reason: `None of its drawings has a ${dateKey} Submit Date on the MDS, so there's no record of them going out at ${stage}. Check the stage.` };
-  const waitingNow = drawings.filter((d) => waiting.some((w) => w.drawingNo.toUpperCase() === d.number && w.stage === stage)).map((d) => d.number);
-  return { ok: true, stage, commenter: who.commenter, drawings: drawings.filter((d) => !notSent.includes(d.number)).map((d) => ({ ...d, rev: d.revs[d.revs.length - 1] || null })), notSent, waitingNow };
-}
-async function sharedLinkFor(path) {
-  try { return (await dropboxCall("sharing/create_shared_link_with_settings", { path })).url || null; }
-  catch (e) {
-    try { return JSON.parse(e.body || "{}").error?.shared_link_already_exists?.metadata?.url || null; } catch { return null; }
-  }
-}
-// Log one merged PDF against each of its drawings on the MDS (skipping any that already list it)
-async function logMergedOnMds(notion, placed, name, link) {
-  const commentProp = `${placed.stage} Comments`, reviewerProp = `${placed.stage} Client Reviewers`;
-  for (const d of placed.drawings) {
-    const rt = d.page.properties?.[commentProp]?.rich_text ?? [];
-    if (rt.map((r) => r.text?.content ?? r.plain_text ?? "").join("").toLowerCase().includes(name.toLowerCase())) continue;
-    const ms = d.page.properties?.[reviewerProp]?.multi_select ?? [];
-    await notion.pages.update({ page_id: d.page.id, properties: {
-      [commentProp]: { rich_text: [...rt.map((r) => ({ type: "text", text: { content: r.text?.content ?? r.plain_text ?? "", link: r.text?.link || null } })),
-        ...(rt.length ? [{ type: "text", text: { content: ", " } }] : []), { type: "text", text: { content: `${name} (p.${d.pages.join(",")})`, link: link ? { url: link } : null } }] },
-      [reviewerProp]: { multi_select: ms.some((o) => o.name === placed.commenter) ? ms.map((o) => ({ name: o.name })) : [...ms.map((o) => ({ name: o.name })), { name: placed.commenter }] },
-    } });
-  }
+  return out;
 }
 
 async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
@@ -1436,9 +1405,11 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
     const named = [...(await dropboxList(box.folder)), ...(await dropboxList(`${box.folder}/${FOLDER.REVIEWED}`))];
     const known = [...new Set(named.map((e) => parseClientCommentName(e.name.replace(/^R_/i, "").replace(/\.pdf$/i, ""))).filter((x) => x.ok).map((x) => x.commenter))];
     const taken = new Set(named.map((e) => e.name.toLowerCase()));
-    for (const f of box.files) {
+    const queue = [...box.files];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const f = queue[qi];
       const date = yymmdd(f.server_modified);
-      let r = placeInboxFile(f.name, { waiting, past, known, date }), merged = null;
+      let r = placeInboxFile(f.name, { waiting, past, known, date }), parts = null;
       // Comments from before Drawing Flow kept submissions: the drawing is only on the MDS
       if (!r.ok && (/^No drawing on this project/.test(r.reason) || /no record of it being issued/.test(r.reason))) {
         const fromMds = await pastFromMds(notion, f.name);
@@ -1447,49 +1418,59 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
       }
       // The name doesn't place it: read the drawing numbers off its pages (a merged PDF, or a name
       // without the drawing number). Reading PDFs takes time, so only a few per run; the rest wait.
-      if (!r.ok && maxMerged > 0 && (f.size || 0) <= MERGED_MAX_BYTES) {
+      let bytes = null;
+      if (!r.ok && !f.fromSplit && maxMerged > 0 && (f.size || 0) <= MERGED_MAX_BYTES) {
         maxMerged--;
-        let found = new Map();
-        try { found = drawingsOnPages(await pdfPagesText(await dropboxDownload(f.path_display))); }
+        let texts = [];
+        try { bytes = await dropboxDownload(f.path_display); texts = await pdfPagesText(bytes); }
         catch (err) { console.warn(`[inbox] could not read ${f.name}:`, err.message); }
-        const onMds = [...found.keys()];
-        if (onMds.length === 1 || found.size > 1) {
-          // One drawing: put its number (and the revision printed with it) into the name and place it as usual
-          const only = onMds.length === 1 ? onMds[0] : null;
-          if (only) {
-            const d = found.get(only), extra = `${f.name.replace(/\.pdf$/i, "")}_${only}${/(^|[^A-Z0-9])[PC]\d{2,3}([^A-Z0-9]|$)/i.test(f.name) || !d.revs.length ? "" : "_" + d.revs[d.revs.length - 1]}.pdf`;
-            let r2 = placeInboxFile(extra, { waiting, past, known, date });
-            if (!r2.ok && (/^No drawing on this project/.test(r2.reason) || /no record of it being issued/.test(r2.reason))) {
-              const fromMds = await pastFromMds(notion, extra);
-              if (fromMds.entry) r2 = placeInboxFile(extra, { waiting, past: [...past, fromMds.entry], known, date });
-              else if (fromMds.reason) r2 = { ok: false, reason: fromMds.reason };
-            }
-            r = r2.ok ? r2 : { ok: false, reason: `Its pages show ${only}. ${r2.reason}` };
-          } else {
-            const placed = await placeMergedFile(notion, f.name, found, { known, waiting });
-            if (placed.ok) merged = placed; else r = { ok: false, reason: placed.reason };
+        const perPage = texts.map(pageNumbers), printed = [...new Set(perPage.flat())];
+        if (!printed.length) r = { ok: false, reason: `${r.reason} No drawing numbers could be read from the PDF either (it may be a scan).` };
+        else {
+          const groups = assignPages(perPage, await onMdsOf(notion, printed));
+          if (!groups.size) r = { ok: false, reason: `${r.reason} None of the drawing numbers on its pages (${printed.slice(0, 5).join(", ")}${printed.length > 5 ? "…" : ""}) are on the MDS.` };
+          else {
+            // Named after the original, with the drawing number (and the revision printed on its
+            // sheets, when the name has none)
+            const stem = f.name.replace(/\.pdf$/i, "").slice(0, 120), namedRev = /(^|[^A-Z0-9])[PC]\d{2,3}([^A-Z0-9]|$)/i.test(stem);
+            parts = [...groups].map(([number, idx]) => {
+              const rv = revsIn(idx.map((i) => texts[i]).join("\n"));
+              return { number, idx, name: `${stem}_${number}${namedRev || !rv.length ? "" : "_" + rv[rv.length - 1]}.pdf` };
+            });
           }
-        } else if (!found.size) r = { ok: false, reason: `${r.reason} No drawing numbers could be read from the PDF either (it may be a scan).` };
-      }
-      if (merged) {
-        try {
-          const name = `R_${date}_${merged.commenter}_COMBINED_${merged.stage}_${merged.drawings.length}-drawings.pdf`;
-          const to = `${box.folder}/${FOLDER.REVIEWED}/${name}`;
-          if (taken.has(name.toLowerCase())) throw new Error(`Reviewed already has ${name}. If these are new comments, rename one of them.`);
-          await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: to, autorename: false });
-          taken.add(name.toLowerCase());
-          await logMergedOnMds(notion, merged, name, await sharedLinkFor(to));
-          const list = merged.drawings.map((d) => d.number).join(", ");
-          summary.sorted.push({ from: f.name, to: name, merged: true, stage: merged.stage, drawings: merged.drawings.map((d) => d.number) });
-          const notes = [merged.notSent.length ? ` Not logged (no ${merged.stage === "A4.5" ? "C01" : merged.stage} Submit Date on the MDS): ${merged.notSent.join(", ")}.` : "",
-            merged.waitingNow.length ? ` Out for comment now at ${merged.stage}: ${merged.waitingNow.join(", ")} — if these comments are for that round, save those pages as their own PDF too.` : ""].join("");
-          await addNotification({ type: merged.notSent.length || merged.waitingNow.length ? "warning" : "success", filename: f.name,
-            message: `Merged comments (${merged.commenter}) logged on the MDS at ${merged.stage} for ${merged.drawings.length} drawings (${list}) and filed in Reviewed as ${name}.${notes}` });
-        } catch (err) {
-          summary.check.push({ file: f.name, reason: err.message });
-          try { await addNotification({ type: "warning", filename: f.name, message: `Comment inbox (${box.projectNo}): ${err.message}` }); } catch {}
         }
-        continue;
+      }
+      if (parts && parts.length === 1) {
+        // One drawing: place it under the new name; the file itself stays whole
+        const p = parts[0];
+        let r2 = placeInboxFile(p.name, { waiting, past, known, date });
+        if (!r2.ok && (/^No drawing on this project/.test(r2.reason) || /no record of it being issued/.test(r2.reason))) {
+          const fromMds = await pastFromMds(notion, p.name);
+          if (fromMds.entry) r2 = placeInboxFile(p.name, { waiting, past: [...past, fromMds.entry], known, date });
+          else if (fromMds.reason) r2 = { ok: false, reason: fromMds.reason };
+        }
+        r = r2.ok ? r2 : { ok: false, reason: `Its pages show ${p.number}. ${r2.reason}` };
+      } else if (parts) {
+        // Several drawings: split it, and sort each part in this run
+        try {
+          const made = await splitPdf(bytes, new Map(parts.map((p) => [p.number, p.idx])));
+          const inInbox = new Set((await dropboxList(box.inbox)).map((e) => e.name.toLowerCase()));
+          for (const m of made) {
+            const part = parts.find((p) => p.number === m.number);
+            let name = part.name;
+            for (let k = 2; inInbox.has(name.toLowerCase()); k++) name = part.name.replace(/\.pdf$/i, ` (${k}).pdf`);
+            inInbox.add(name.toLowerCase());
+            await dropboxUploadBytes(`${box.inbox}/${name}`, m.bytes);
+            queue.push({ name, path_display: `${box.inbox}/${name}`, server_modified: f.server_modified, size: m.bytes.length, fromSplit: true });
+          }
+          await dropboxCall("files/move_v2", { from_path: f.path_display, to_path: `${box.inbox}/${FOLDER.INBOX_SPLIT}/${f.name}`, autorename: true });
+          (summary.split ||= []).push({ file: f.name, parts: made.map((m) => ({ drawingNo: m.number, pages: m.pages })) });
+          try { await addNotification({ type: "success", filename: f.name,
+            message: `Comment inbox (${box.projectNo}): split ${f.name} into ${made.length} PDFs, one per drawing (${made.map((m) => `${m.number} p.${m.pages.join(",")}`).join("; ")}). The original is in 00_Inbox/Split.` }); } catch {}
+          continue;
+        } catch (err) {
+          r = { ok: false, reason: `It covers ${parts.length} drawings (${parts.map((p) => p.number).join(", ")}) but couldn't be split: ${err.message}` };
+        }
       }
       if (r.ok && (taken.has(r.name.toLowerCase()) || taken.has(("R_" + r.name).toLowerCase()))) r = { ok: false, reason: `05_Client Comments already has ${r.name}. If these are new comments, rename one of them.` };
       try {

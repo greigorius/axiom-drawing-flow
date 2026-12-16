@@ -601,15 +601,13 @@ The Review Comments column now uses comments logged at the submission's **own st
 
 When a file's name doesn't place it, the sorter reads the drawing numbers off its pages (the PDF's
 text; scans with no text can't be read and go to Check). Up to two such PDFs a scheduled run, one
-from the cockpit's Sort inbox; the rest wait for the next run.
+from the cockpit's Scan Comments; the rest wait for the next run.
 
-- **One drawing on the pages:** its number (and the latest revision printed with it, if the name
-  has none) is added to the name, and it is placed as usual.
-- **Several drawings on the MDS:** not split. The stage comes from the name (S4, S5 or A4.5), or is
-  A4.5 when every drawing shows a C revision; otherwise it goes to Check asking for the stage. Each
-  drawing with that stage's Submit Date (Actual) gets the comments logged: `{Stage} Comments` gains
-  the file name with its pages (e.g. `… (p.1,2)`), linked to the PDF when Dropbox gives a shared
-  link, and the commenter is added to `{Stage} Client Reviewers`. The PDF goes once to
-  `05_Client Comments/Reviewed/R_{YYMMDD}_{Commenter}_COMBINED_{Stage}_{n}-drawings.pdf`. A
-  notification lists the drawings, any with no Submit Date at that stage (not logged), and any out
-  for comment at that stage now (save those pages as their own PDF if they belong to that round).
+- **Each page belongs to one drawing:** the MDS drawing number printed on it most often (the last
+  printed if tied, usually the title block's). A page with none goes with the page before.
+- **One drawing:** the file is placed under its name plus the drawing number (and the latest
+  revision printed on it, if the name has none); the PDF itself isn't changed.
+- **Several drawings:** split into one PDF per drawing, `{original name}_{DrawingNo}[_{Rev}].pdf`,
+  saved back into 00_Inbox and sorted in the same run like any other file (renamed into
+  05_Client Comments, or to Check with a note). The original goes to `00_Inbox/Split`. A
+  notification lists the parts and their pages.
