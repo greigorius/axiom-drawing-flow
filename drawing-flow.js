@@ -1479,7 +1479,13 @@ async function sortCommentInbox(notion, { maxMerged = 2 } = {}) {
       // The name doesn't place it: read the drawing numbers off its pages (a merged PDF, or a name
       // without the drawing number). Reading PDFs takes time, so only a few per run; the rest wait.
       let bytes = null;
-      if (!r.ok && !f.fromSplit && maxMerged > 0 && (f.size || 0) <= MERGED_MAX_BYTES) {
+      const readable = !r.ok && !f.fromSplit && (f.size || 0) <= MERGED_MAX_BYTES;
+      if (readable && maxMerged <= 0) {
+        // its pages need reading, and this run has read its share: it waits in 00_Inbox for the next
+        (summary.waiting ||= []).push(f.name);
+        continue;
+      }
+      if (readable && maxMerged > 0) {
         maxMerged--;
         let texts = [];
         try { bytes = await dropboxDownload(f.path_display); texts = await pdfPagesText(bytes); }

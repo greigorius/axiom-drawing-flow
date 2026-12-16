@@ -708,6 +708,20 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.strictEqual(part1.getPageCount(), 2, "pages 1-2 in the first drawing's PDF");
   extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedP;
   ok("comment inbox: a merged PDF is split one PDF per drawing and each part is sorted");
+  // Two merged PDFs and one read per run (the cockpit's button): the second waits in 00_Inbox
+  {
+    const bytes = new Uint8Array(fs.readFileSync(__dirname + "/fixtures/merged-comments.pdf"));
+    Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG) });
+    extraDwgs = [{ id: "dwg2", properties: { "Drawing Number": title(DWG2) } }];
+    dbx.files = { [`${IN}/A batch S5 FOS.pdf`]: 1, [`${IN}/B batch S5 FOS.pdf`]: 1 };
+    dbx.content = { [`${IN}/A batch S5 FOS.pdf`]: bytes, [`${IN}/B batch S5 FOS.pdf`]: bytes };
+    r = await call("POST /api/df/sort-comment-inbox");
+    assert.strictEqual(r.json.split.length, 1, JSON.stringify(r.json));
+    assert.deepEqual(r.json.waiting, ["B batch S5 FOS.pdf"]);
+    assert.ok(dbx.files[`${IN}/B batch S5 FOS.pdf`] && !dbx.files[`${IN}/Check/B batch S5 FOS.pdf`], "not sent to Check");
+    extraDwgs = []; dbx.content = {}; pages.dwg1.properties = savedP;
+  }
+  ok("comment inbox: a merged PDF beyond this run's share waits for the next run instead of going to Check");
 
   // A merged PDF logged whole by the earlier version: its entries come off the MDS, and it goes back
   // into 00_Inbox and is split
