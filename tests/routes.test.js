@@ -783,6 +783,24 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   }
   ok("tidy 05_Client Comments: older comments go to Reviewed, logged and attached; the live round stays");
 
+  // The comment scan without Make: Drawing Flow lists 05_Client Comments itself (Make's listing
+  // stopped at 1,000 files, so new comments were never logged) and logs each one through the ingest
+  {
+    const fresh = `261217_AXS_003_S5_P02_${DWG}.pdf`, done = `R_260901_F&P_003_S5_P01_${DWG}.pdf`;
+    dbx.files = { [`${CC}/${fresh}`]: 1, [`${CC}/${done}`]: 1, [`${CC}/notes.txt`]: 1 };
+    dbx.folders.add(`${R}/24-367`);
+    const savedS = { ...pages.dwg1.properties };
+    Object.assign(pages.dwg1.properties, { "Drawing Number": title(DWG), "S5 Comments": rt(""), "S5 Client Reviewers": { multi_select: [] } });
+    submissions = [{ id: "ts1", properties: { "Status": sel("Issued"), "Stage": sel("S5"), "Revision": sel("P02"), "QA Round": { number: 1 }, "Drawing": rel("dwg1"), "Submission": title(`24-367-003_${DWG}_S5_R1`), "Comment Paths": { rich_text: [] } } }];
+    updates.length = 0;
+    const r1 = await mod.exports.scanClientComments(notion);
+    assert.deepEqual(r1.logged, [fresh], JSON.stringify(r1));
+    assert.ok(updates.some((u) => u.page_id === "ts1" && u.properties["DM Action"]?.select?.name === "Review Comments"), "the card moves to Review Client Comments");
+    assert.ok(updates.some((u) => u.properties["S5 Comments"]), "logged on the MDS");
+    pages.dwg1.properties = savedS; submissions = [];
+  }
+  ok("comment scan: Drawing Flow reads 05_Client Comments itself and logs a new comment (not reviewed ones)");
+
   // A merged PDF logged whole by the earlier version: its entries come off the MDS, and it goes back
   // into 00_Inbox and is split
   const OLD = "R_261216_F&P_COMBINED_S5_2-drawings.pdf";

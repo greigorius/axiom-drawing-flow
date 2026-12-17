@@ -2038,6 +2038,248 @@ async function findInputsRow(notion, projectId, taskId) {
 
 // --- Route factory ---
 
+// The comment ingest (POST /api/df/cr-ingest): logs one client-comment PDF on the MDS and its
+// submission. Made outside the Express app so the comment scan below can call it directly.
+function makeCrIngest(notion) {
+  function rejectedFile(res, { error, detail = null, received = null }) {
+    const body = { ok: true, rejected: true, error };
+    if (detail   !== null) body.detail   = detail;
+    if (received !== null) body.received = received;
+    return res.json(body);
+  }
+  return async (req, res) => {
+    try {
+      const { filePath, dropboxPath, shareLink, filename } = req.body || {};
+      const pathStr = (filePath || dropboxPath || "").replace(/\\/g, "/");
+      const name = filename || pathStr.split("/").pop();
+      if (!name) return res.status(400).json({ ok: false, error: "filename required" });
+
+      // Already-reviewed files (moved to Reviewed/ with R_) are never re-ingested, and C01 returns
+      // ({Item}_{Stage}_{Rev}_{DrawingNo}_{Grade}_{YYMMDD}.pdf in 05_Client Comments, or a legacy
+      // Grade Returns/ folder) aren't client comments at all.
+      // The inbox is sorted (renamed and moved up) before the scan; nothing there is ingested as-is
+      if (/\/00_inbox\//i.test(pathStr)) return res.json({ ok: true, skipped: true, reason: "in 00_Inbox, waiting to be sorted" });
+      if (name.toUpperCase().startsWith(REVIEWED_PREFIX) || /\/reviewed\//i.test(pathStr)) {
+        return res.json({ ok: true, skipped: true, reason: "already reviewed" });
+      }
+      if (isGradeReturnName(name) || /\/grade returns\//i.test(pathStr)) {
+        return res.json({ ok: true, skipped: true, reason: "grade return, not a client comment" });
+      }
+
+      const parsed = parseClientCommentName(name.replace(/\.pdf$/i, ""));
+      if (!parsed.ok) {
+        await addNotification({ type: "error", filename: name, message: parsed.error });
+        return rejectedFile(res, { error: `Could not parse filename: ${name} — ${parsed.error}`, received: name });
+      }
+      const { drawingNo, revision, itemNo } = parsed;
+      const clientAcronym = parsed.commenter;
+
+      const matches = await queryAll(notion, DRAWINGS_DB, {
+        property: "Drawing Number", title: { contains: drawingNo },
+      });
+      // "contains" also matches longer numbers (…-2421 inside …-24217) — prefer the exact one.
+      const drawing = matches.find((m) => (getProp(m, "Drawing Number", "title") || "").trim().toUpperCase() === drawingNo.toUpperCase())
+                   ?? (matches.length === 1 ? matches[0] : null);
+      if (!drawing) {
+        const message = matches.length ? `${matches.length} MDS drawings partly match ${drawingNo}, none exactly — check the drawing number` : `No MDS drawing for ${drawingNo}`;
+        await addNotification({ type: "error", filename: name, message });
+        return res.json({ ok: true, matched: false, note: message });
+      }
+
+      // Stage: the filename says (current naming); else a legacy stage folder; else the drawing's
+      // Issued submission (matching the comment's rev when there's more than one).
+      const loc         = locateProject(pathStr);
+      const folderStage = loc?.stageSeg ? normalizeStage(loc.stageSeg) : null;
+      const knownStage  = parsed.stage || folderStage;
+      if (knownStage && !COMMENT_STAGES.includes(knownStage)) {
+        const message = `Client comments aren't tracked for ${knownStage} — only ${COMMENT_STAGES.join(" / ")}`;
+        await addNotification({ type: "error", filename: name, message });
+        return res.json({ ok: true, matched: false, note: message });
+      }
+      const issued = await queryAll(notion, SUBMISSIONS_DB, {
+        and: [
+          { property: "Drawing", relation: { contains: drawing.id } },
+          { property: "Status",  select:   { equals: "Issued"     } },
+          ...(knownStage ? [{ property: "Stage", select: { equals: knownStage } }] : []),
+        ],
+      });
+      const byRound  = (a, b) => (getProp(b, "QA Round", "number") ?? 0) - (getProp(a, "QA Round", "number") ?? 0);
+      const revMatch = revision ? issued.filter((p) => (getProp(p, "Revision", "select") || "").toUpperCase() === revision) : [];
+      const target   = (revMatch.length ? revMatch : issued).sort(byRound)[0] ?? null;
+      const stage    = knownStage || (target ? getProp(target, "Stage", "select") : null);
+
+      if (!stage) {
+        const message = `No Issued submission for ${drawingNo} — can't tell which stage these comments belong to`;
+        await addNotification({ type: "error", filename: name, message });
+        return res.json({ ok: true, matched: false, note: message });
+      }
+      if (!COMMENT_STAGES.includes(stage)) {
+        const message = `Client comments aren't tracked for ${stage} — only ${COMMENT_STAGES.join(" / ")}`;
+        await addNotification({ type: "error", filename: name, message });
+        return res.json({ ok: true, matched: false, note: message });
+      }
+
+      // Late comments: the PDF names a revision that is no longer out with the client
+      // because the DM has already graded it (often straight from the client's email,
+      // before the scan picked the file up). There is no card to move, but the comments
+      // still belong to that submission. Attach them to it, file the PDF in Reviewed/ the
+      // way Log Status would have, and tell the DM whether the DT has seen them yet.
+      // This runs before the dedupe below on purpose: a file that an earlier scan logged
+      // to the MDS but left loose in 05_Client Comments gets tidied on the next scan.
+      if (!target && revision) {
+        const graded = (await queryAll(notion, SUBMISSIONS_DB, {
+          and: [
+            { property: "Drawing",  relation: { contains: drawing.id } },
+            // Graded, or Complete: past comments for an earlier round are filed the same way
+            { or: [{ property: "Status", select: { equals: "Graded" } }, { property: "Status", select: { equals: "Complete" } }] },
+            { property: "Stage",    select:   { equals: stage        } },
+            { property: "Revision", select:   { equals: revision     } },
+          ],
+        })).sort(byRound)[0] ?? null;
+        const move = graded ? computeReviewedMove(pathStr) : null;
+        if (graded && move) {
+          const lateProp = `${stage} Comments`;
+          const lateRT   = drawing.properties?.[lateProp]?.rich_text ?? [];
+          const lateText = lateRT.map((r) => r.text?.content ?? "").join("").toLowerCase();
+          if (!lateText.includes(name.replace(/^R_/i, "").toLowerCase())) {
+            const sep = lateRT.length ? [{ type: "text", text: { content: ", " } }] : [];
+            const seg = { type: "text", text: { content: name, link: shareLink ? { url: shareLink } : null } };
+            const revProp = `${stage} Client Reviewers`;
+            const ms = drawing.properties?.[revProp]?.multi_select ?? [];
+            await notion.pages.update({ page_id: drawing.id, properties: {
+              [lateProp]: { rich_text: [...lateRT, ...sep, seg] },
+              [revProp]:  { multi_select: ms.some((o) => o.name === clientAcronym)
+                ? ms.map((o) => ({ name: o.name }))
+                : [...ms.map((o) => ({ name: o.name })), { name: clientAcronym }] },
+            }});
+          }
+          const reviewedShort = toShortDropboxPath(move.to);
+          const paths = readPathList(graded, "Comment Paths");
+          const base  = name.replace(/^R_/i, "").toLowerCase();
+          if (!paths.some((p) => p.toLowerCase().replace(/^.*\//, "").replace(/^r_/, "") === base)) paths.push(reviewedShort);
+          await notion.pages.update({ page_id: graded.id, properties: {
+            "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) },
+          }});
+          await moveToReviewed(move, "late-comments", { submissionId: graded.id });
+          const lateGrade = getProp(graded, "Client Grade", "select") || "NA";
+          const notified  = getProp(graded, "DT Notified", "checkbox") ?? false;
+          // Past comments: the drawing has moved on to a later revision (or the round is
+          // complete), so this is filing for the record, not something for the DT to act on
+          const currentRev = getProp(drawing, "Rev", "select");
+          const pastRound  = getProp(graded, "Status", "select") === "Complete" || (currentRev && revRank(revision) < revRank(currentRev));
+          const message   = pastRound
+            ? `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged and filed in Reviewed${currentRev ? ` (the drawing is now at ${currentRev})` : ""}.`
+            : `Client comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} arrived after it was graded ${lateGrade} — ` +
+              `attached to that submission and filed in Reviewed. ` +
+              (notified ? "The grade email has already gone, so send the DT this PDF."
+                        : "They'll be linked in the grade email when you send it.");
+          await addNotification({ type: pastRound ? "success" : "warning", filename: name, message });
+          console.log(`[cr-ingest] late comments ${name} → graded ${drawingNo} ${stage} ${revision}`);
+          return res.json({ ok: true, matched: true, late: true, drawingId: drawing.id, submissionId: graded.id,
+                            stage, clientAcronym, drawingNo, itemNo, revision, dtNotified: notified, moved: move.to });
+        }
+      }
+
+      const commentProp  = `${stage} Comments`;
+      const reviewerProp = `${stage} Client Reviewers`;
+
+      // Deduplicate — skip if this filename (with or without R_ prefix) is already recorded.
+      // Case-insensitive: Dropbox/Make can return the same file's extension in a different
+      // case on different list passes ("_P01.pdf" vs "_P01.PDF").
+      const existingRT   = drawing.properties?.[commentProp]?.rich_text ?? [];
+      const existingText = existingRT.map((r) => r.text?.content ?? "").join("").toLowerCase();
+      const baseScanName = name.replace(/^R_/i, "").toLowerCase();
+      if (existingText.includes(baseScanName)) {
+        console.log(`[cr-ingest] already ingested, skipping: ${name}`);
+        return res.json({ ok: true, matched: true, skipped: true, drawingId: drawing.id, stage, drawingNo });
+      }
+
+      const separator  = existingRT.length ? [{ type: "text", text: { content: ", " } }] : [];
+      const newSegment = { type: "text", text: { content: name, link: shareLink ? { url: shareLink } : null } };
+
+      const existingMS  = drawing.properties?.[reviewerProp]?.multi_select ?? [];
+      const multiSelect = existingMS.some((o) => o.name === clientAcronym)
+        ? existingMS.map((o) => ({ name: o.name }))
+        : [...existingMS.map((o) => ({ name: o.name })), { name: clientAcronym }];
+
+      await notion.pages.update({ page_id: drawing.id, properties: {
+        [commentProp]:  { rich_text: [...existingRT, ...separator, newSegment] },
+        [reviewerProp]: { multi_select: multiSelect },
+      }});
+
+      // Hand the submission back to the DM for comment review. Status stays "Issued".
+      let submissionId = null;
+      if (target) {
+        submissionId = target.id;
+        const shortPath = toShortDropboxPath(pathStr);
+        const paths = readPathList(target, "Comment Paths");
+        if (shortPath && !paths.some((p) => p.toLowerCase() === shortPath.toLowerCase())) paths.push(shortPath);
+        const receivedAt = now();
+        try {
+          await notion.pages.update({ page_id: target.id, properties: {
+            "Ball In Court": { select: { name: BIC.COMMENTS_RECEIVED } },
+            "BIC Since":     { date:   { start: receivedAt           } },
+            // Prescriptive, unlike Approve/Bounce/Log Status: flags that reviewing the
+            // comments is the action now required. Cleared when the DM logs the grade.
+            "DM Action":     { select: { name: "Review Comments"    } },
+            "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) },
+          }});
+        } catch (err) {
+          console.warn(`[cr-ingest] Submission update failed for ${drawingNo} ${stage}:`, err.message);
+        }
+      } else {
+        console.warn(`[cr-ingest] no Issued submission found for ${drawingNo} ${stage} — ${stage} Comments written but Ball In Court not updated`);
+        // Past comments for a round with no submission record (before Drawing Flow): logged on
+        // the MDS above; file the PDF in Reviewed so 05_Client Comments only holds live ones
+        const currentRev = getProp(drawing, "Rev", "select");
+        if (revision && currentRev && revRank(revision) < revRank(currentRev)) {
+          const move = computeReviewedMove(pathStr);
+          if (move) await moveToReviewed(move, "past-comments");
+          await addNotification({ type: "success", filename: name,
+            message: `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged on the MDS and filed in Reviewed (the drawing is now at ${currentRev}).` });
+          return res.json({ ok: true, matched: true, past: true, drawingId: drawing.id, stage, clientAcronym, drawingNo, itemNo, revision, moved: move?.to || null });
+        }
+      }
+
+      console.log(`[cr-ingest] ${name} → ${drawingNo} ${stage} (${clientAcronym})`);
+      const noCard = target ? "" : ` — no Issued ${stage} submission${revision ? ` at ${revision}` : ""}, so no card moved; check the stage/rev in the filename`;
+      await addNotification({ type: target ? "success" : "error", filename: name,
+        message: `Client comments (${clientAcronym}) logged against ${drawingNo} ${stage}${noCard}` });
+      res.json({ ok: true, matched: true, drawingId: drawing.id, submissionId, stage, clientAcronym, drawingNo, itemNo, revision });
+    } catch (err) {
+      console.error("[cr-ingest]", err);
+      res.status(500).json({ ok: false, error: err.message });
+    }
+};
+}
+
+// ── Comment scan, without Make (Dec 2026) ───────────────────────────────────
+// Make's scan listed the whole Drawing Submissions tree with a 1,000-file cap; once the tree grew
+// past that, the newest comments were never listed and never logged. This lists each project's
+// 05_Client Comments folder itself (no cap, nothing else) and logs every comment PDF there through
+// the same ingest. Re-running is safe: the ingest skips files already recorded on the MDS.
+async function scanClientComments(notion, { timeLeft = () => Infinity } = {}) {
+  const projects = await dropboxList(`${DROPBOX_ROOT}/Drawing Submissions`);
+  if (projects === null) return { skipped: true, reason: "Dropbox isn't set up for Drawing Flow" };
+  const ingest = makeCrIngest(notion), out = { logged: [], already: 0, notMatched: [], rejected: [], left: [] };
+  for (const p of projects.filter((e) => e[".tag"] === "folder")) {
+    const files = (await dropboxList(`${p.path_display}/${FOLDER.CLIENT_COMMENTS}`))
+      .filter((e) => e[".tag"] === "file" && /\.pdf$/i.test(e.name) && !e.name.toUpperCase().startsWith(REVIEWED_PREFIX));
+    for (const f of files) {
+      if (timeLeft() < 3000) { out.left.push(f.name); continue; }
+      const r = await new Promise((resolve, reject) => {
+        const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { resolve({ status: this.statusCode, ...b }); return this; } };
+        Promise.resolve(ingest({ body: { filePath: f.path_display, dropboxPath: f.path_display, filename: f.name } }, res)).catch(reject);
+      }).catch((e) => ({ status: 500, ok: false, error: e.message }));
+      if (r.rejected || r.status >= 400) out.rejected.push({ file: f.name, error: r.error || r.reason || `HTTP ${r.status}` });
+      else if (r.matched === false) out.notMatched.push({ file: f.name, note: r.note || null });
+      else if (r.skipped) out.already++;
+      else out.logged.push(f.name);
+    }
+  }
+  return out;
+}
+
 module.exports = function mountDrawingFlow(app, notion) {
 
   // POST /api/df/ingest
@@ -3356,11 +3598,20 @@ module.exports = function mountDrawingFlow(app, notion) {
   });
 
   app.post("/api/df/scan-comments", async (req, res) => {
-    const webhookUrl = process.env.MAKE_CR_INGEST_WEBHOOK || process.env.MAKE_ACTIONS_WEBHOOK;
-    if (!webhookUrl) return res.status(500).json({ ok: false, error: "MAKE_CR_INGEST_WEBHOOK / MAKE_ACTIONS_WEBHOOK env var not set" });
-    // Sort the inboxes first, so their files are in place when Make lists 05_Client Comments
+    // Sort the inboxes first, so their files are in place in 05_Client Comments
     let inbox = null;
     try { inbox = await sortCommentInbox(notion, { maxMerged: 1, budgetMs: 6000 }); } catch (err) { console.warn("[scan-comments] inbox sort failed:", err.message); }
+    // Drawing Flow reads 05_Client Comments itself (in the background function when deployed: it
+    // can take a minute); Make's scan is only the fallback when Drawing Flow has no Dropbox access
+    if (process.env.DROPBOX_APP_KEY && process.env.URL) {
+      try {
+        const r = await fetch(`${process.env.URL}/.netlify/functions/sort-inbox-background`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ task: "scan" }) });
+        return res.json({ ok: r.status === 202, inbox, scan: "started", note: "Comments are being logged in the background: the cards move in a minute or two." });
+      } catch (err) { console.warn("[scan-comments] background scan failed to start:", err.message); }
+    }
+    if (process.env.DROPBOX_APP_KEY) return res.json({ ok: true, inbox, scan: await scanClientComments(notion, { timeLeft: () => 8000 }) });
+    const webhookUrl = process.env.MAKE_CR_INGEST_WEBHOOK || process.env.MAKE_ACTIONS_WEBHOOK;
+    if (!webhookUrl) return res.status(500).json({ ok: false, error: "MAKE_CR_INGEST_WEBHOOK / MAKE_ACTIONS_WEBHOOK env var not set" });
     await fireWebhook(webhookUrl, { action: "cr-ingest", requestedAt: now() });
     res.json({ ok: true, inbox });
   });
@@ -3382,210 +3633,7 @@ module.exports = function mountDrawingFlow(app, notion) {
   //                   `Comment Paths` so Log Status can move it to Reviewed/R_… afterwards.
   // The DM reviews the PDF in Drawboard (synced back in place), then grades in the Hub.
 
-  app.post("/api/df/cr-ingest", async (req, res) => {
-    try {
-      const { filePath, dropboxPath, shareLink, filename } = req.body || {};
-      const pathStr = (filePath || dropboxPath || "").replace(/\\/g, "/");
-      const name = filename || pathStr.split("/").pop();
-      if (!name) return res.status(400).json({ ok: false, error: "filename required" });
-
-      // Already-reviewed files (moved to Reviewed/ with R_) are never re-ingested, and C01 returns
-      // ({Item}_{Stage}_{Rev}_{DrawingNo}_{Grade}_{YYMMDD}.pdf in 05_Client Comments, or a legacy
-      // Grade Returns/ folder) aren't client comments at all.
-      // The inbox is sorted (renamed and moved up) before the scan; nothing there is ingested as-is
-      if (/\/00_inbox\//i.test(pathStr)) return res.json({ ok: true, skipped: true, reason: "in 00_Inbox, waiting to be sorted" });
-      if (name.toUpperCase().startsWith(REVIEWED_PREFIX) || /\/reviewed\//i.test(pathStr)) {
-        return res.json({ ok: true, skipped: true, reason: "already reviewed" });
-      }
-      if (isGradeReturnName(name) || /\/grade returns\//i.test(pathStr)) {
-        return res.json({ ok: true, skipped: true, reason: "grade return, not a client comment" });
-      }
-
-      const parsed = parseClientCommentName(name.replace(/\.pdf$/i, ""));
-      if (!parsed.ok) {
-        await addNotification({ type: "error", filename: name, message: parsed.error });
-        return rejectedFile(res, { error: `Could not parse filename: ${name} — ${parsed.error}`, received: name });
-      }
-      const { drawingNo, revision, itemNo } = parsed;
-      const clientAcronym = parsed.commenter;
-
-      const matches = await queryAll(notion, DRAWINGS_DB, {
-        property: "Drawing Number", title: { contains: drawingNo },
-      });
-      // "contains" also matches longer numbers (…-2421 inside …-24217) — prefer the exact one.
-      const drawing = matches.find((m) => (getProp(m, "Drawing Number", "title") || "").trim().toUpperCase() === drawingNo.toUpperCase())
-                   ?? (matches.length === 1 ? matches[0] : null);
-      if (!drawing) {
-        const message = matches.length ? `${matches.length} MDS drawings partly match ${drawingNo}, none exactly — check the drawing number` : `No MDS drawing for ${drawingNo}`;
-        await addNotification({ type: "error", filename: name, message });
-        return res.json({ ok: true, matched: false, note: message });
-      }
-
-      // Stage: the filename says (current naming); else a legacy stage folder; else the drawing's
-      // Issued submission (matching the comment's rev when there's more than one).
-      const loc         = locateProject(pathStr);
-      const folderStage = loc?.stageSeg ? normalizeStage(loc.stageSeg) : null;
-      const knownStage  = parsed.stage || folderStage;
-      if (knownStage && !COMMENT_STAGES.includes(knownStage)) {
-        const message = `Client comments aren't tracked for ${knownStage} — only ${COMMENT_STAGES.join(" / ")}`;
-        await addNotification({ type: "error", filename: name, message });
-        return res.json({ ok: true, matched: false, note: message });
-      }
-      const issued = await queryAll(notion, SUBMISSIONS_DB, {
-        and: [
-          { property: "Drawing", relation: { contains: drawing.id } },
-          { property: "Status",  select:   { equals: "Issued"     } },
-          ...(knownStage ? [{ property: "Stage", select: { equals: knownStage } }] : []),
-        ],
-      });
-      const byRound  = (a, b) => (getProp(b, "QA Round", "number") ?? 0) - (getProp(a, "QA Round", "number") ?? 0);
-      const revMatch = revision ? issued.filter((p) => (getProp(p, "Revision", "select") || "").toUpperCase() === revision) : [];
-      const target   = (revMatch.length ? revMatch : issued).sort(byRound)[0] ?? null;
-      const stage    = knownStage || (target ? getProp(target, "Stage", "select") : null);
-
-      if (!stage) {
-        const message = `No Issued submission for ${drawingNo} — can't tell which stage these comments belong to`;
-        await addNotification({ type: "error", filename: name, message });
-        return res.json({ ok: true, matched: false, note: message });
-      }
-      if (!COMMENT_STAGES.includes(stage)) {
-        const message = `Client comments aren't tracked for ${stage} — only ${COMMENT_STAGES.join(" / ")}`;
-        await addNotification({ type: "error", filename: name, message });
-        return res.json({ ok: true, matched: false, note: message });
-      }
-
-      // Late comments: the PDF names a revision that is no longer out with the client
-      // because the DM has already graded it (often straight from the client's email,
-      // before the scan picked the file up). There is no card to move, but the comments
-      // still belong to that submission. Attach them to it, file the PDF in Reviewed/ the
-      // way Log Status would have, and tell the DM whether the DT has seen them yet.
-      // This runs before the dedupe below on purpose: a file that an earlier scan logged
-      // to the MDS but left loose in 05_Client Comments gets tidied on the next scan.
-      if (!target && revision) {
-        const graded = (await queryAll(notion, SUBMISSIONS_DB, {
-          and: [
-            { property: "Drawing",  relation: { contains: drawing.id } },
-            // Graded, or Complete: past comments for an earlier round are filed the same way
-            { or: [{ property: "Status", select: { equals: "Graded" } }, { property: "Status", select: { equals: "Complete" } }] },
-            { property: "Stage",    select:   { equals: stage        } },
-            { property: "Revision", select:   { equals: revision     } },
-          ],
-        })).sort(byRound)[0] ?? null;
-        const move = graded ? computeReviewedMove(pathStr) : null;
-        if (graded && move) {
-          const lateProp = `${stage} Comments`;
-          const lateRT   = drawing.properties?.[lateProp]?.rich_text ?? [];
-          const lateText = lateRT.map((r) => r.text?.content ?? "").join("").toLowerCase();
-          if (!lateText.includes(name.replace(/^R_/i, "").toLowerCase())) {
-            const sep = lateRT.length ? [{ type: "text", text: { content: ", " } }] : [];
-            const seg = { type: "text", text: { content: name, link: shareLink ? { url: shareLink } : null } };
-            const revProp = `${stage} Client Reviewers`;
-            const ms = drawing.properties?.[revProp]?.multi_select ?? [];
-            await notion.pages.update({ page_id: drawing.id, properties: {
-              [lateProp]: { rich_text: [...lateRT, ...sep, seg] },
-              [revProp]:  { multi_select: ms.some((o) => o.name === clientAcronym)
-                ? ms.map((o) => ({ name: o.name }))
-                : [...ms.map((o) => ({ name: o.name })), { name: clientAcronym }] },
-            }});
-          }
-          const reviewedShort = toShortDropboxPath(move.to);
-          const paths = readPathList(graded, "Comment Paths");
-          const base  = name.replace(/^R_/i, "").toLowerCase();
-          if (!paths.some((p) => p.toLowerCase().replace(/^.*\//, "").replace(/^r_/, "") === base)) paths.push(reviewedShort);
-          await notion.pages.update({ page_id: graded.id, properties: {
-            "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) },
-          }});
-          await moveToReviewed(move, "late-comments", { submissionId: graded.id });
-          const lateGrade = getProp(graded, "Client Grade", "select") || "NA";
-          const notified  = getProp(graded, "DT Notified", "checkbox") ?? false;
-          // Past comments: the drawing has moved on to a later revision (or the round is
-          // complete), so this is filing for the record, not something for the DT to act on
-          const currentRev = getProp(drawing, "Rev", "select");
-          const pastRound  = getProp(graded, "Status", "select") === "Complete" || (currentRev && revRank(revision) < revRank(currentRev));
-          const message   = pastRound
-            ? `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged and filed in Reviewed${currentRev ? ` (the drawing is now at ${currentRev})` : ""}.`
-            : `Client comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} arrived after it was graded ${lateGrade} — ` +
-              `attached to that submission and filed in Reviewed. ` +
-              (notified ? "The grade email has already gone, so send the DT this PDF."
-                        : "They'll be linked in the grade email when you send it.");
-          await addNotification({ type: pastRound ? "success" : "warning", filename: name, message });
-          console.log(`[cr-ingest] late comments ${name} → graded ${drawingNo} ${stage} ${revision}`);
-          return res.json({ ok: true, matched: true, late: true, drawingId: drawing.id, submissionId: graded.id,
-                            stage, clientAcronym, drawingNo, itemNo, revision, dtNotified: notified, moved: move.to });
-        }
-      }
-
-      const commentProp  = `${stage} Comments`;
-      const reviewerProp = `${stage} Client Reviewers`;
-
-      // Deduplicate — skip if this filename (with or without R_ prefix) is already recorded.
-      // Case-insensitive: Dropbox/Make can return the same file's extension in a different
-      // case on different list passes ("_P01.pdf" vs "_P01.PDF").
-      const existingRT   = drawing.properties?.[commentProp]?.rich_text ?? [];
-      const existingText = existingRT.map((r) => r.text?.content ?? "").join("").toLowerCase();
-      const baseScanName = name.replace(/^R_/i, "").toLowerCase();
-      if (existingText.includes(baseScanName)) {
-        console.log(`[cr-ingest] already ingested, skipping: ${name}`);
-        return res.json({ ok: true, matched: true, skipped: true, drawingId: drawing.id, stage, drawingNo });
-      }
-
-      const separator  = existingRT.length ? [{ type: "text", text: { content: ", " } }] : [];
-      const newSegment = { type: "text", text: { content: name, link: shareLink ? { url: shareLink } : null } };
-
-      const existingMS  = drawing.properties?.[reviewerProp]?.multi_select ?? [];
-      const multiSelect = existingMS.some((o) => o.name === clientAcronym)
-        ? existingMS.map((o) => ({ name: o.name }))
-        : [...existingMS.map((o) => ({ name: o.name })), { name: clientAcronym }];
-
-      await notion.pages.update({ page_id: drawing.id, properties: {
-        [commentProp]:  { rich_text: [...existingRT, ...separator, newSegment] },
-        [reviewerProp]: { multi_select: multiSelect },
-      }});
-
-      // Hand the submission back to the DM for comment review. Status stays "Issued".
-      let submissionId = null;
-      if (target) {
-        submissionId = target.id;
-        const shortPath = toShortDropboxPath(pathStr);
-        const paths = readPathList(target, "Comment Paths");
-        if (shortPath && !paths.some((p) => p.toLowerCase() === shortPath.toLowerCase())) paths.push(shortPath);
-        const receivedAt = now();
-        try {
-          await notion.pages.update({ page_id: target.id, properties: {
-            "Ball In Court": { select: { name: BIC.COMMENTS_RECEIVED } },
-            "BIC Since":     { date:   { start: receivedAt           } },
-            // Prescriptive, unlike Approve/Bounce/Log Status: flags that reviewing the
-            // comments is the action now required. Cleared when the DM logs the grade.
-            "DM Action":     { select: { name: "Review Comments"    } },
-            "Comment Paths": { rich_text: richTextChunks(paths.join("\n")) },
-          }});
-        } catch (err) {
-          console.warn(`[cr-ingest] Submission update failed for ${drawingNo} ${stage}:`, err.message);
-        }
-      } else {
-        console.warn(`[cr-ingest] no Issued submission found for ${drawingNo} ${stage} — ${stage} Comments written but Ball In Court not updated`);
-        // Past comments for a round with no submission record (before Drawing Flow): logged on
-        // the MDS above; file the PDF in Reviewed so 05_Client Comments only holds live ones
-        const currentRev = getProp(drawing, "Rev", "select");
-        if (revision && currentRev && revRank(revision) < revRank(currentRev)) {
-          const move = computeReviewedMove(pathStr);
-          if (move) await moveToReviewed(move, "past-comments");
-          await addNotification({ type: "success", filename: name,
-            message: `Past comments (${clientAcronym}) for ${drawingNo} ${stage} ${revision} logged on the MDS and filed in Reviewed (the drawing is now at ${currentRev}).` });
-          return res.json({ ok: true, matched: true, past: true, drawingId: drawing.id, stage, clientAcronym, drawingNo, itemNo, revision, moved: move?.to || null });
-        }
-      }
-
-      console.log(`[cr-ingest] ${name} → ${drawingNo} ${stage} (${clientAcronym})`);
-      const noCard = target ? "" : ` — no Issued ${stage} submission${revision ? ` at ${revision}` : ""}, so no card moved; check the stage/rev in the filename`;
-      await addNotification({ type: target ? "success" : "error", filename: name,
-        message: `Client comments (${clientAcronym}) logged against ${drawingNo} ${stage}${noCard}` });
-      res.json({ ok: true, matched: true, drawingId: drawing.id, submissionId, stage, clientAcronym, drawingNo, itemNo, revision });
-    } catch (err) {
-      console.error("[cr-ingest]", err);
-      res.status(500).json({ ok: false, error: err.message });
-    }
-  });
+  app.post("/api/df/cr-ingest", makeCrIngest(notion));
 
   // POST /api/df/test-webhook
   // Diagnostic endpoint — fires a minimal dt-summary test payload to MAKE_ACTIONS_WEBHOOK
@@ -5147,4 +5195,5 @@ async function runTidyComments(notion, budgetMs = 12 * 60 * 1000) {
   return r;
 }
 module.exports.runTidyComments = runTidyComments;
+module.exports.scanClientComments = scanClientComments;
 

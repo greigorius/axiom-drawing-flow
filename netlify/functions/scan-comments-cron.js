@@ -29,6 +29,15 @@ async function sortInbox(event) {
 }
 
 exports.handler = async (event) => {
+  // Drawing Flow lists 05_Client Comments itself now (Make's listing stopped at 1,000 files, so the
+  // newest comments were missed): hand the sort and the scan to the background function
+  if (process.env.DROPBOX_APP_KEY && process.env.URL) {
+    try {
+      const r = await fetch(`${process.env.URL}/.netlify/functions/sort-inbox-background`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ task: "scan" }) });
+      console.log(`[scan-comments-cron] background scan started (${r.status})`);
+      return { statusCode: 200, body: JSON.stringify({ ok: r.status === 202 }) };
+    } catch (err) { console.error("[scan-comments-cron] background scan failed to start:", err.message); }
+  }
   await sortInbox(event);
   if (!WEBHOOK) {
     console.error("[scan-comments-cron] MAKE_CR_INGEST_WEBHOOK / MAKE_ACTIONS_WEBHOOK not set — nothing fired.");
