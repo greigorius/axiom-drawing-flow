@@ -1224,7 +1224,7 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
       "Dropbox Path": { url: `Drawing Submissions/24-354/03_Ready For Issue/003_S4_P01_${DWG}_AI_R1.PDF` } } },
     // No Share Link — must degrade to plain text, never a dead anchor.
     { id: "d2", properties: { "Status": sel("Rejected"), "DT Notified": { checkbox: false }, "Stage": sel("S5"), "DM Action": sel("Bounce"),
-      "Submission": title(`24-354-112_${DWG}_S5_R1`), "DT": rel("dtAI"), "QA Round": { number: 1 },
+      "Submission": title(`24-354-112_${DWG}_S5_R1`), "DT": rel("dtAI"), "QA Round": { number: 1 }, "Item": rel("item-112-0000-0000-0000-000000000000"),
       "Folder Link": { url: null },
       "Share Link":  { url: null },
       "Dropbox Path": { url: `Drawing Submissions/24-354/02_Rejected/112_S5_P02_${DWG}_AI_R1.PDF` } } },
@@ -1251,6 +1251,10 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   assert.match(blocks, /<code>24-354\/01_Pending<\/code>/);
   assert.match(blocks, /dropping only a <code>_R1<\/code>/);
   ok("DT email: filenames link to the files, folders are named not linked, stale Folder Link ignored");
+  // The DM reviews on the Sheet Wall: a bounced drawing links to its item's board for the comments
+  assert.match(blocks, /<a href="https:\/\/sheet-wall\.netlify\.app\/\?item=item112000000000000000000000000"[^>]*>See the DM's comments on the Sheet Wall<\/a>/, blocks);
+  assert.match(blocks, /comments are on the Sheet Wall/);
+  ok("DT email: a bounced drawing links to the item's Sheet Wall board");
 
   // A bounce stamps the revision due date so the cockpit can show a real deadline.
   submissions = [

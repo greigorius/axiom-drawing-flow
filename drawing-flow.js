@@ -2730,6 +2730,8 @@ module.exports = function mountDrawingFlow(app, notion) {
           qaRound:   getProp(page, "QA Round",     "number"),
           grade:     getProp(page, "Client Grade", "select"),
           reviewed:  getProp(page, "Reviewed",     "date"),
+          // The DM reviews on the item's Sheet Wall board; the email links there for the comments
+          itemId:    (getProp(page, "Item", "relation") || [])[0] || null,
         };
       }));
 
@@ -2757,6 +2759,7 @@ module.exports = function mountDrawingFlow(app, notion) {
           actionLabel:  item.actionLabel,
           qaRound:      item.qaRound,
           grade:        item.grade,
+          itemId:       item.itemId,
         });
         byDT[dtKey].pageIds.push(item.pageId);
       }
@@ -2790,6 +2793,8 @@ module.exports = function mountDrawingFlow(app, notion) {
               <td style="padding:4px 8px;color:#333;">
                 ${nameCell}
                 ${d.fileName && d.drawingNo ? `<div style="font-size:11px;color:#888;">${d.drawingNo}</div>` : ""}
+                ${d.itemId && (d.actionLabel.startsWith("Bounced") || d.actionLabel === "QA Approved")
+                  ? `<div style="font-size:11px;margin-top:2px;"><a href="${sheetWallItemUrl(d.itemId)}" style="color:#3b5bdb;">See the DM's comments on the Sheet Wall</a></div>` : ""}
               </td>
               <td style="padding:4px 8px;color:#555;">${d.stage}</td>
               <td style="padding:4px 8px;color:#555;">${d.actionLabel}</td>
@@ -2803,7 +2808,7 @@ module.exports = function mountDrawingFlow(app, notion) {
           const instruction = firstAction === "QA Approved"
             ? `Click a filename above to open the approved PDF. Upload the DWGs (and any other approved files) to <code>${projectFolder}/03_Ready For Issue</code>, keeping the filename exactly as listed and dropping only a <code>_R1</code>/<code>_R2</code> suffix if the drawing was bounced along the way.`
             : firstAction.startsWith("Bounced")
-              ? `Click a filename above to open your marked-up PDF. Revise to the DM comments and upload the revised PDF to <code>${projectFolder}/01_Pending</code>, named {Item}_{Stage}_{Rev}_{DrawingNo}_{Initials}.pdf (no _R# suffix).`
+              ? `The DM's comments are on the Sheet Wall (the link under each drawing). Revise to them and upload the revised PDF to <code>${projectFolder}/01_Pending</code>, named {Item}_{Stage}_{Rev}_{DrawingNo}_{Initials}.pdf (no _R# suffix).`
               : null;
           const instructionRow = instruction
             ? `<tr><td colspan="3" style="padding:4px 8px 10px;font-size:12px;color:#888;font-style:italic;">${instruction}</td></tr>`
