@@ -100,7 +100,7 @@ const pages = {
   dtGF:  { id: "dtGF", properties: { "Name": title("Greig Fensome"), "Email": { email: "g@x.com" } } },
   dtAI:  { id: "dtAI", properties: { "Name": title("Andrew Isted"), "Email": { email: "a@x.com" } } },
 };
-let submissions = [];
+let submissions = [], programme = [];
 const created = [], updates = [];
 // Minimal evaluator for the Notion filters drawing-flow.js uses on the Submissions DB.
 const val = (page, prop) => page.properties[prop];
@@ -134,6 +134,7 @@ const notion = {
       : [] };
     if (database_id === "DWGS")  return { results: [pages.dwg1, ...extraDwgs] };
     if (database_id === "TEAM")  return { results: [pages.dtGF, pages.dtAI] };
+    if (database_id === "41d210e4582e81a79051f50cb7f3c6fe") return { results: programme };
     if (database_id === "SUBS") {
       let r = submissions.filter((s) => match(s, filter));
       if (sorts?.[0]?.property === "QA Round") r = r.sort((a, b) => (b.properties["QA Round"]?.number ?? 0) - (a.properties["QA Round"]?.number ?? 0));
@@ -1286,11 +1287,47 @@ let n = 0; const ok = (name) => { n++; console.log("✓", name); };
   const bounceProps = updates.find((u) => u.page_id === "b9").properties;
   assert.ok(bounceProps["Revision Due"]?.date?.start, "bounce writes a Revision Due date");
   assert.match(bounceProps["Revision Due"].date.start, /^\d{4}-\d{2}-\d{2}$/, "as a plain date");
-  const dueAt = new Date(bounceProps["Revision Due"].date.start);
-  assert.ok(dueAt > new Date(bounceProps["Reviewed"].date.start), "and it is after the review date");
-  assert.ok(dueAt.getDay() !== 0 && dueAt.getDay() !== 6, "working days only — never lands on a weekend");
-  ok("bounce: stamps Revision Due, review date + Revision Days in working days");
+  ok("bounce: stamps a Revision Due date");
 
+  // Due back the next working day, or sooner to be a working day ahead of the submission date;
+  // the drawing's status follows the ball to the DT.
+  const RealDate = Date, dwgSaved = { ...pages.dwg1.properties };
+  const today = new RealDate().toISOString().slice(0, 10);
+  const prog = (pinned, forecast, track) => ({ id: "prog", properties: { "Track": rt(track),
+    "Pinned Submission": { date: pinned ? { start: pinned } : null }, "Forecast Submission": { date: forecast ? { start: forecast } : null } } });
+  const bounceWith = async (rows) => {
+    programme = rows; updates.length = 0;
+    submissions = [{ id: "b10", properties: { "Status": sel("Submitted"), "Stage": sel("S5"), "Drawing": rel("dwg1"), "DT": rel("dtAI"),
+      "Submission": title(`24-354-003_${DWG}_S5_R1`), "Dropbox Path": { url: `Drawing Submissions/24-354/01_Pending/003_S5_P03_${DWG}_AI.pdf` } } }];
+    const b = await call("PATCH /api/df/submissions/:id/bounce", { params: { id: "b10" } });
+    assert.strictEqual(b.status, 200, JSON.stringify(b.json));
+    return { due: updates.find((u) => u.page_id === "b10").properties["Revision Due"].date.start,
+             status: updates.find((u) => u.page_id === "dwg1")?.properties["Drawing Status"].select.name };
+  };
+  pages.dwg1.properties["Item"] = rel("task1");
+  const nextWD = (await bounceWith([])).due;
+  assert.ok(nextWD > today);
+  assert.deepStrictEqual(await bounceWith([prog(null, "2099-01-07")]), { due: nextWD, status: "DT Review" });
+  assert.strictEqual((await bounceWith([prog(today, "2099-01-07")])).due, today, "a pinned date wins; submission today means due now");
+  assert.strictEqual((await bounceWith([prog(nextWD, null)])).due, today, "submission next working day means due today");
+  assert.strictEqual((await bounceWith([prog(today, null, "Zone 1"), prog(null, "2099-01-07")])).due, nextWD, "another track's date is not used");
+  ok("bounce: due the next working day, or today when the submission date needs it; Drawing Status → DT Review");
+  pages.dwg1.properties["Lock Status"] = { checkbox: true };
+  assert.strictEqual((await bounceWith([])).status, undefined);
+  ok("bounce: a drawing with Lock Status ticked keeps its status");
+  pages.dwg1.properties = { ...dwgSaved }; programme = [];
+
+  submissions = [{ id: "ap1", properties: { "Status": sel("Submitted"), "Stage": sel("S5"), "Drawing": rel("dwg1"), "DT": rel("dtAI"),
+    "Submission": title(`24-354-003_${DWG}_S5_R1`), "Dropbox Path": { url: `Drawing Submissions/24-354/01_Pending/003_S5_P03_${DWG}_AI.pdf` } } }];
+  updates.length = 0;
+  assert.strictEqual((await call("PATCH /api/df/submissions/:id/approve", { params: { id: "ap1" } })).status, 200);
+  assert.strictEqual(updates.find((u) => u.page_id === "dwg1").properties["Drawing Status"].select.name, "DT Review");
+  Object.assign(submissions[0].properties, { "Status": sel("Approved"), "Ball In Court": sel("DT") });
+  updates.length = 0;
+  r = await call("POST /api/df/stage-upload", { body: { filePath: `${R}/24-354/03_Ready For Issue/003_S5_P03_${DWG}.dwg` } });
+  assert.strictEqual(r.json.updated, 1);
+  assert.strictEqual(updates.find((u) => u.page_id === "dwg1").properties["Drawing Status"].select.name, "DM Review");
+  ok("Drawing Status follows Ball In Court: approved → DT Review, DWGs uploaded → DM Review");
 
   // stage-upload still finds the stage when the DWG keeps a _R# suffix
   // ── stage-upload ───────────────────────────────────────────────────────

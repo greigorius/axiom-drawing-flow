@@ -1709,7 +1709,7 @@ const Cockpit = () => {
             // what rate-limited the cockpit into 500s. Rows actioned before Revision Due
             // existed simply show no chip, and gain one the next time they are actioned.
             <span className={`k-pill ${dueCls(s.revisionDue)}`}
-              title={`Revision due ${shortDate(s.revisionDue)} — review date + the project's Revision Days`}>
+              title={`Revision due ${shortDate(s.revisionDue)}`}>
               {dueLabel(s.revisionDue)}
             </span>
           )}

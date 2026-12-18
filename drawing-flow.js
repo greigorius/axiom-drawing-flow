@@ -47,6 +47,8 @@ const INPUTS_DB      = () => process.env.NOTION_DB_INPUTS;
 const ACTIVITY_LOG_DB = process.env.NOTION_DB_ACTIVITY_LOG;
 const ACTIONS_INFO_DB = process.env.NOTION_DB_ACTIONS_INFO;
 const RFIS_DB         = process.env.NOTION_DB_RFIS;
+// Programme Dates: one row per item × stage, written by the Hub. Read-only here.
+const PROGRAMME_DB    = process.env.NOTION_DB_PROGRAMME || "41d210e4582e81a79051f50cb7f3c6fe";
 
 // Whether an RFI sitting at Raise/Open counts as a blocker on its item. Provisional: on by
 // default so the blocker strip has real content from day one, but whether *every* open RFI
@@ -189,16 +191,101 @@ const INTERNAL_BIC = new Set([
 const isExternalBIC = (bic) => !!bic && EXTERNAL_BIC.has(bic);
 const isInternalBIC = (bic) => !!bic && INTERNAL_BIC.has(bic);
 
-// ── Working-days helper ──────────────────────────────────────────────────────
+// ── Working-days helpers ─────────────────────────────────────────────────────
+// England & Wales bank holidays for a year, as YYYY-MM-DD. One-off extra holidays are not included.
+const bankHolidayCache = {};
+function bankHolidays(year) {
+  if (bankHolidayCache[year]) return bankHolidayCache[year];
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const at  = (m, d) => new Date(Date.UTC(year, m, d));
+  const set = new Set();
+  // Fixed dates: one that lands on a weekend, or on a day already taken, moves to the next free weekday
+  const fixed = (d) => {
+    while (d.getUTCDay() === 0 || d.getUTCDay() === 6 || set.has(iso(d))) d.setUTCDate(d.getUTCDate() + 1);
+    set.add(iso(d));
+  };
+  fixed(at(0, 1)); fixed(at(11, 25)); fixed(at(11, 26));
+  // Easter Sunday (Gregorian computus)
+  const a = year % 19, b = Math.floor(year / 100), c = year % 100;
+  const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const l = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const n = h + l - 7 * m + 114;
+  const easter = [Math.floor(n / 31) - 1, (n % 31) + 1];
+  set.add(iso(at(easter[0], easter[1] - 2))); set.add(iso(at(easter[0], easter[1] + 1)));
+  // First Monday in May, last Monday in May, last Monday in August
+  const monday = (d, step) => { while (d.getUTCDay() !== 1) d.setUTCDate(d.getUTCDate() + step); set.add(iso(d)); };
+  monday(at(4, 1), 1); monday(at(4, 31), -1); monday(at(7, 31), -1);
+  return (bankHolidayCache[year] = set);
+}
+function isWorkingDay(d) {
+  const dow = d.getUTCDay();
+  return dow !== 0 && dow !== 6 && !bankHolidays(d.getUTCFullYear()).has(d.toISOString().slice(0, 10));
+}
+// `days` may be negative, to count back.
 function addWorkingDays(dateStr, days) {
-  const d = new Date(dateStr);
-  let added = 0;
-  while (added < days) {
-    d.setDate(d.getDate() + 1);
-    const dow = d.getDay();
-    if (dow !== 0 && dow !== 6) added++;   // skip Sat & Sun
+  const d = new Date(String(dateStr).slice(0, 10)), step = days < 0 ? -1 : 1;
+  let left = Math.abs(days);
+  while (left > 0) {
+    d.setUTCDate(d.getUTCDate() + step);
+    if (isWorkingDay(d)) left--;
   }
   return d.toISOString().slice(0, 10);
+}
+
+// When a bounced drawing is due back: the next working day, or sooner if that is what it takes
+// to have it a working day before its submission date. Never before the bounce itself.
+function bounceDueDate(bouncedAt, submissionDate) {
+  const next = addWorkingDays(bouncedAt, 1);
+  if (!submissionDate) return next;
+  const dayBefore = addWorkingDays(submissionDate, -1);
+  if (dayBefore >= next) return next;
+  return dayBefore > bouncedAt ? dayBefore : bouncedAt;
+}
+
+// The submission date a drawing is working to: its item's current Programme Dates row for the
+// stage (the drawing's own track if it has one). A pinned date wins over the forecast.
+// Null when there is none, or it can't be read: the bounce then just uses the next working day.
+async function getSubmissionDate(notion, drawing, stage) {
+  try {
+    const itemId = (getProp(drawing, "Item", "relation") || [])[0];
+    if (!itemId) return null;
+    const rows = await queryAll(notion, PROGRAMME_DB, { and: [
+      { property: "Item",    relation: { contains: itemId } },
+      { property: "Stage",   select:   { equals: stage    } },
+      { property: "Current", checkbox: { equals: true     } },
+    ] });
+    const trackOf = (p) => (getProp(p, "Track", "rich_text") || "").trim();
+    const row = rows.find((r) => trackOf(r) === trackOf(drawing)) || rows.find((r) => !trackOf(r));
+    if (!row) return null;
+    const date = getProp(row, "Pinned Submission", "date") || getProp(row, "Forecast Submission", "date");
+    return date ? date.slice(0, 10) : null;
+  } catch (err) {
+    console.warn("[getSubmissionDate] no programme date:", err.message);
+    return null;
+  }
+}
+
+// While a drawing is in QA its MDS Drawing Status follows the submission's Ball In Court.
+// From Issue onwards the status comes from the stage and grade instead.
+const QA_DRAWING_STATUS = { DM: "DM Review", DT: "DT Review" };
+async function syncQaDrawingStatus(notion, drawings, bic) {
+  for (const drawing of drawings) {
+    if (getProp(drawing, "Lock Status", "checkbox")) continue;   // the DM is holding this one by hand
+    try {
+      await withNotionRetry(() => notion.pages.update({ page_id: drawing.id, properties: {
+        "Drawing Status": { select: { name: QA_DRAWING_STATUS[bic] } },
+      }}));
+    } catch (err) { console.warn(`[drawing-status] ${drawing.id}:`, err.message); }
+  }
+}
+async function getDrawings(notion, submissionPage) {
+  const out = [];
+  for (const id of getProp(submissionPage, "Drawing", "relation") || []) {
+    try { out.push(await withNotionRetry(() => notion.pages.retrieve({ page_id: id }))); }
+    catch (err) { console.warn(`[drawing] could not read ${id}:`, err.message); }
+  }
+  return out;
 }
 
 // ── Resolve revision days from Projects DB via Drawing → Item → Project chain ─
@@ -3717,6 +3804,7 @@ module.exports = function mountDrawingFlow(app, notion) {
     } catch (err) {
       return res.status(500).json({ ok: false, error: "Submission update failed", detail: err.message });
     }
+    await syncQaDrawingStatus(notion, await getDrawings(notion, submissionPage), "DT");   // DWGs to upload
 
     const submissionTitle = getProp(submissionPage, "Submission", "title");
     const dtIds           = getProp(submissionPage, "DT",         "relation");
@@ -4019,6 +4107,7 @@ module.exports = function mountDrawingFlow(app, notion) {
           "BIC Since":     { date:   { start: now()           } },
         }}).catch((e) => console.warn(`[stage-upload] update failed ${page.id}:`, e.message))
       ));
+      for (const page of matching) await syncQaDrawingStatus(notion, await getDrawings(notion, page), "DM");
 
       console.log(`[stage-upload] Updated ${matching.length} submission(s) → Awaiting Issue, BIC: DM`);
       res.json({ ok: true, updated: matching.length });
@@ -4054,13 +4143,12 @@ module.exports = function mountDrawingFlow(app, notion) {
     const dropboxMove = computeDropboxMove(rawPath, "bounce", qaRound);
     const bouncedAt   = now();
 
-    // When the revised drawing is due back. Same calculation the grade email has always
-    // shown: the review date plus the project's Revision Days, in working days. Storing it
-    // on the submission is what lets the cockpit show a real per-drawing deadline instead
-    // of falling back to the item's shared programme date.
-    const bounceDrawingIds = getProp(submissionPage, "Drawing", "relation");
-    const bounceRevDays    = await getRevisionDays(notion, bounceDrawingIds);
-    const bounceRevDue     = addWorkingDays(bouncedAt, bounceRevDays);
+    // Stored on the submission so the cockpit can show a real per-drawing deadline.
+    const bounceDrawings = await getDrawings(notion, submissionPage);
+    const submissionDue  = bounceDrawings[0]
+      ? await getSubmissionDate(notion, bounceDrawings[0], getProp(submissionPage, "Stage", "select"))
+      : null;
+    const bounceRevDue   = bounceDueDate(bouncedAt, submissionDue);
 
     try {
       await notion.pages.update({ page_id: id, properties: {
@@ -4077,6 +4165,7 @@ module.exports = function mountDrawingFlow(app, notion) {
     } catch (err) {
       return res.status(500).json({ ok: false, error: "Submission update failed", detail: err.message });
     }
+    await syncQaDrawingStatus(notion, bounceDrawings, BIC.BOUNCED);
     if (!dropboxMove) console.warn(`[bounce] ${id}: no Dropbox move — Dropbox Path "${rawPath}" is not in a Pending folder`);
 
     const submissionTitle = getProp(submissionPage, "Submission", "title");
@@ -4112,7 +4201,7 @@ module.exports = function mountDrawingFlow(app, notion) {
     await resolveActionRow(notion, getProp(submissionPage, "A&I Row", "rich_text"));
 
     console.log(`[bounce] ${id} → ${dropboxMove?.to ?? "no move"}`);
-    res.json({ ok: true, bouncedAt, ...(dropboxMove ? { dropboxMove } : {}) });
+    res.json({ ok: true, bouncedAt, revisionDue: bounceRevDue, ...(dropboxMove ? { dropboxMove } : {}) });
   });
 
   // PATCH /api/df/submissions/:id/log-status

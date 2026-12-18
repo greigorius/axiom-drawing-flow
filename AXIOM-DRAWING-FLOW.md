@@ -177,7 +177,7 @@ All routes are mounted from `drawing-flow.js` under `/api/df/`.
 | `Client Grade` | select | `A`, `B`, `C`, `NA`, `Approved`, `Rejected` |
 | `Dropbox Path` | url | Relative path (from `Drawing Submissions/`) — backend reconstructs full path |
 | `Folder Link` | url | Dropbox shared folder link, written back by Make at approve/bounce. **No longer read by anything** — see "Why the DT emails link files, not folders" below. Kept so Make's PATCH keeps working. |
-| `Revision Due` | date | When the DT's revised submission is due back. Written at bounce and at grade (review date + the project's `Revision Days`, in working days); cleared by a grade that closes the drawing. Drives the due-date chip on cockpit column 1. |
+| `Revision Due` | date | When the DT's revised submission is due back. At bounce: the next working day, or sooner if needed to land a working day before the stage's submission date (Programme Dates: pinned, else forecast), never before the bounce. At grade: return date + the project's `Revision Days`, in working days. Working days skip weekends and bank holidays. Cleared by a grade that closes the drawing. Drives the due-date chip on cockpit column 1. |
 | `Blocked` | checkbox | Manually flag a submission as blocked (excluded from normal queue logic) |
 | `Comment Paths` | rich text | Dropbox paths of client comment PDFs logged by cr-ingest (one per line); rewritten to their `Reviewed/R_…` paths at Log Status |
 
@@ -196,7 +196,7 @@ The backend writes to these MDS properties on Approve, Bounce, and Log Status:
 | `S4 Status` / `S5 Status` / `PRD Status` / `AB Status` | Log Status |
 | `S4 Status Date` / `S5 Status Date` / `PRD Status Date` / `AB Status Date` | Log Status |
 | `C01 Sign Off` | Log Status (A4.5, Approved only) |
-| Drawing Status | All actions |
+| Drawing Status | All actions. During QA it follows Ball In Court: DM → DM Review (submitted, DWGs uploaded), DT → DT Review (bounced, approved and awaiting DWGs), unless the drawing's Lock Status is ticked |
 
 **Critical:** Never write to `(Plan)`, `(Adj)`, or formula properties — these will throw Notion API errors.
 
